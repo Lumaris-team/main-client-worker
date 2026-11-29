@@ -1,0 +1,65 @@
+// Client for ai-client-worker — every Lumaris AI call goes through the
+// AI_CLIENT service binding. This worker no longer touches Workers AI
+// directly; model execution, conversations and AI gateways live in the
+// dedicated AI worker.
+//
+// Route mapping (ai-client-worker):
+//   <category|chat|conversations|limits|...>  → AIfunction router
+//   run                                      → internal model call
+//     (workspace features pass gateway: "workspace")
+
+async function aiFetch(env, pathWithQuery, { method = "POST", body, headers }: any = {}) {
+  if (!env.AI_CLIENT) {
+    throw new Error("AI_CLIENT service binding is not configured");
+  }
+  const fwd = new Headers();
+  for (const h of ["content-type"]) {
+    const v = headers?.get?.(h);
+    if (v) fwd.set(h, v);
+  }
+  const init: any = { method, headers: fwd };
+  if (method !== "GET" && method !== "HEAD") {
+    if (body instanceof FormData) {
+      init.body = body;
+    } else {
+      init.body = JSON.stringify(body ?? {});
+      if (!fwd.has("content-type")) fwd.set("Content-Type", "application/json");
+    }
+  }
+  const res = await env.AI_CLIENT.fetch(new Request(`https://ai.internal/${pathWithQuery}`, init));
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data?.error || `AI worker error (${res.status})`);
+  }
+  return data;
+}
+
+// Proxied /api/ai/* route — returns the AIfunction result object.
+export async function aiProxy(env, subPath, method, body, headers, search = "") {
+  return await aiFetch(env, `${subPath || ""}${search}`, { method, body, headers });
+}
+
+// Internal model call for workspace features (learning, stats…).
+// Always routed through the "workspace" AI gateway.
+// conversationId/conversationName turn the call into a stored conversation
+// (chapter Q&A); omit them for stateless generation (tests, flashcards…).
+export async function aiRun(env, {
+  model, prompt, maxTokens, gateway = "workspace",
+  conversationId, conversationName, titleGenerationModel,
+}) {
+  const data = await aiFetch(env, "run", {
+    method: "POST",
+    body: { model, prompt, maxTokens, gateway, conversationId, conversationName, titleGenerationModel },
+  });
+  return {
+    ok: !!data?.ok,
+    response: data?.response,
+    error: data?.error,
+    raw: data?.raw,
+  };
+}
+
+// AI usage limits (settings stats page).
+export async function aiLimits(env) {
+  return await aiFetch(env, "limits", { method: "GET" });
+}

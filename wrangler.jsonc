@@ -1,6 +1,6 @@
 {
-  "name": "dashboard",
-  "main": "src/index.js",
+  "name": "main-client-worker",
+  "main": "src/index.ts",
   "compatibility_date": "2026-05-22",
   "workers_dev": true,
   "compatibility_flags": ["nodejs_compat"],
@@ -18,10 +18,8 @@
       }
     }
   },
-  "ai": {
-    "name": "AI",
-    "binding": "AI"
-  },
+  // All Workers AI / AI Gateway traffic lives in ai-client-worker,
+  // reached through the AI_CLIENT service binding.
   "services": [
     {
       "binding": "AUTH_CLIENT_WORKER",
@@ -34,6 +32,10 @@
     {
       "binding": "MEGA_CLIENT",
       "service": "mega-client-worker"
+    },
+    {
+      "binding": "AI_CLIENT",
+      "service": "ai-client-worker"
     }
   ],
   "d1_databases": [
