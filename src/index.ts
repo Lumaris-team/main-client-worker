@@ -205,8 +205,15 @@ export default {
             body: method === "GET" || method === "HEAD" ? undefined : JSON.stringify(body ?? {}),
           }));
           const edData = await edRes.json().catch(() => ({}));
-          if (!edRes.ok) throw new Error(edData?.error || `ED worker error (${edRes.status})`);
-          resp = edData;
+          // Session-cold responses carry a structured marker the client needs
+          // (native ED login flow) — pass them through instead of throwing.
+          if (!edRes.ok && edData?.ed_session_cold) {
+            resp = edData;
+          } else if (!edRes.ok) {
+            throw new Error(edData?.error || `ED worker error (${edRes.status})`);
+          } else {
+            resp = edData;
+          }
         } else if (url.pathname.startsWith("/api/files/")) {
           // Files live in mega-client-worker via the MEGA_CLIENT binding;
           // the storage D1 keeps the lightweight metadata (id = MEGA node ID)
