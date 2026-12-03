@@ -778,7 +778,8 @@ async function learn(env, body) {
   if (!ch) throw new Error("Chapter not found");
   const method = String(body?.method || "");
   const spec = LEARN_METHODS[method];
-  if (!spec) throw new Error(`Unknown learn method: ${method}`);
+  const isGenerator = LEARN_GENERATORS.has(method);
+  if (!spec && !isGenerator) throw new Error(`Unknown learn method: ${method}`);
 
   const subject = await getSubject(env, ch.subject_id);
   const source = truncate(chapterSource(ch), 26000);
@@ -804,8 +805,9 @@ async function learn(env, body) {
     if (weak.length) masteryBlock = `\n=== WEAK NOTIONS (prioritize these) ===\n${weak.join("\n")}`;
   } catch {}
 
-  if (LEARN_GENERATORS.has(method)) {
-    const base = LEARN_GEN_PROMPTS[method] || spec.replace(/^GENERATOR\|/, "");
+  if (isGenerator) {
+    const base = LEARN_GEN_PROMPTS[method] || spec?.replace(/^GENERATOR\|/, "");
+    if (!base) throw new Error(`Missing prompt for learn generator: ${method}`);
     const prompt = `${base}
 ${header}
 
