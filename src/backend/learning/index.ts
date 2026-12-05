@@ -407,6 +407,508 @@ async function reviewLog(env, body) {
   return { ...cardStats(cards), updated };
 }
 
+// ---------- resumable learning sessions ----------
+function learningDB(env) {
+  if (!env.learning) throw new Error("learning D1 binding is not configured");
+  return env.learning;
+}
+
+function decodeSession(row) {
+  if (!row) return null;
+  const parse = (value, fallback) => {
+    try { return value ? JSON.parse(value) : fallback; } catch { return fallback; }
+  };
+  return {
+    ...row,
+    content: parse(row.content_json, {}),
+    progress: parse(row.progress_json, {}),
+    answers: parse(row.answers_json, []),
+    metrics: parse(row.metrics_json, {}),
+  };
+}
+
+async function getLearningSession(env, sessionId) {
+  const id = String(sessionId || "").trim();
+  if (!id) throw new Error("session_id is required");
+  const row = await learningDB(env).prepare(
+    "SELECT * FROM learning_sessions WHERE id = ?"
+  ).bind(id).first();
+  if (!row) throw new Error("Learning session not found");
+  return decodeSession(row);
+}
+
+function currentSessionQuestion(session) {
+  const id = session?.progress?.queue?.[0];
+  if (!id) return null;
+  return (session.content?.questions || []).find((q) => q.id === id) || null;
+}
+
+function sessionResponse(session) {
+  return { ...session, current_question: currentSessionQuestion(session) };
+}
+
+async function chapterSessionHistory(env, body) {
+  const lessonId = Number(body?.lesson_id);
+  if (!Number.isInteger(lessonId) || lessonId <= 0) throw new Error("lesson_id is required");
+  const db = learningDB(env);
+  const [activeResult, historyResult, summary] = await Promise.all([
+    db.prepare(
+      "SELECT * FROM learning_sessions WHERE chapter_id = ? AND status IN ('active', 'awaiting_save') ORDER BY updated_at DESC"
+    ).bind(lessonId).all(),
+    db.prepare(
+      `SELECT id, subject_id, subject_name, chapter_id, chapter_name, activity_type, method,
+        status, duration_seconds, correct_count, question_count, score, points, summary,
+        created_at, updated_at, completed_at, saved_at
+       FROM learning_sessions WHERE chapter_id = ? AND status = 'saved' ORDER BY saved_at DESC LIMIT 50`
+    ).bind(lessonId).all(),
+    db.prepare(
+      "SELECT COALESCE(SUM(points), 0) AS points_total, COUNT(*) AS session_count FROM learning_sessions WHERE chapter_id = ? AND status = 'saved'"
+    ).bind(lessonId).first(),
+  ]);
+  const active = (activeResult.results || []).map(decodeSession);
+  const history = (historyResult.results || []).map(decodeSession);
+  return {
+    sessions: active,
+    history,
+    points_total: Number(summary?.points_total) || 0,
+    session_count: Number(summary?.session_count) || 0,
+  };
+}
+
+function courseOnlySource(chapter) {
+  return Object.entries(parseCourseDays(chapter.body, chapter.session_date))
+    .map(([day, content]) => `=== ${day === "legacy" ? "COURS" : `COURS DU ${day}`} ===\n${content}`)
+    .join("\n\n")
+    .trim();
+}
+
+async function generateExerciseQuestions(env, chapter, count, difficulty) {
+  const source = truncate(courseOnlySource(chapter), 30000);
+  if (!source) throw new Error("Ajoute le contenu du cours avant de lancer des exercices");
+  const prompt = `Tu es un professeur expert. À partir exclusivement du cours ci-dessous, crée ${count} exercices courts en français, progressifs et adaptés à une difficulté ${difficulty}/5.
+Chaque question doit être corrigible sans ambiguïté et couvrir une notion importante différente si possible.
+Réponds uniquement en JSON strict :
+{"questions":[{"question":"...","answer":"réponse attendue complète","explanation":"correction expliquée brièvement","hint":"indice sans révéler la réponse","difficulty":1}]}
+Utilise une difficulté entière de 1 à 5. N'invente aucune information absente du cours.
+
+${source}`;
+  const parsed = extractJSON(await ai(env, prompt, 5000));
+  if (!Array.isArray(parsed?.questions) || !parsed.questions.length) {
+    throw new Error("L’IA n’a pas généré d’exercices valides");
+  }
+  const questions = parsed.questions.slice(0, count).map((q, index) => {
+    const question = String(q?.question || "").trim();
+    const answer = String(q?.answer || "").trim();
+    if (!question || !answer) return null;
+    return {
+      id: `q${index + 1}`,
+      question,
+      answer,
+      explanation: String(q?.explanation || "").trim(),
+      hint: String(q?.hint || "").trim(),
+      difficulty: Math.max(1, Math.min(5, Math.round(Number(q?.difficulty) || difficulty))),
+    };
+  }).filter(Boolean);
+  if (!questions.length) throw new Error("L’IA n’a pas généré d’exercices corrigibles");
+  return questions;
+}
+
+async function startLearningSession(env, body) {
+  const db = learningDB(env);
+  const lessonId = Number(body?.lesson_id);
+  if (!Number.isInteger(lessonId) || lessonId <= 0) throw new Error("lesson_id is required");
+  const chapter = await getChapter(env, lessonId);
+  if (!chapter) throw new Error("Chapter not found");
+  const activityType = String(body?.activity_type || "");
+  if (!["exercise", "review", "test", "guided"].includes(activityType)) {
+    throw new Error("Unknown learning activity");
+  }
+  const method = String(body?.method || activityType);
+  const activeRow = await db.prepare(
+    `SELECT * FROM learning_sessions
+     WHERE chapter_id = ? AND activity_type = ? AND method = ?
+       AND status IN ('active', 'awaiting_save')
+     ORDER BY updated_at DESC LIMIT 1`
+  ).bind(lessonId, activityType, method).first();
+  if (activeRow) return { requires_choice: true, session: sessionResponse(decodeSession(activeRow)) };
+
+  let questions = [];
+  let difficulty = Math.max(1, Math.min(5, Math.round(Number(body?.difficulty) || 3)));
+  if (activityType === "exercise") {
+    const count = Math.max(4, Math.min(12, Math.round(Number(body?.count) || 6)));
+    questions = await generateExerciseQuestions(env, chapter, count, difficulty);
+  } else if (activityType === "test") {
+    let tests: Record<string, any> = {};
+    try {
+      tests = typeof chapter.tests === "string" ? JSON.parse(chapter.tests || "{}") : (chapter.tests || {});
+    } catch {
+      throw new Error("Les activités de ce chapitre sont illisibles. Régénérez-les avant de lancer un examen blanc.");
+    }
+    if (!tests || typeof tests !== "object" || Array.isArray(tests)) {
+      throw new Error("Les activités de ce chapitre ont un format invalide. Régénérez-les avant de lancer un examen blanc.");
+    }
+    const activities = Array.isArray(tests?.activities) ? tests.activities : [];
+    if (!activities.length) throw new Error("Génère des activités avant de lancer un examen blanc");
+    questions = activities.map((activity, index) => ({
+      id: `t${index + 1}`,
+      question: [activity?.title, activity?.instruction].filter(Boolean).join("\n"),
+      answer: activity?.answer,
+      explanation: String(activity?.explanation || ""),
+      difficulty: Math.max(1, Math.min(5, Number(activity?.difficulty) || difficulty)),
+      activity,
+    })).filter((q) => q.question && q.answer !== undefined);
+    if (!questions.length) throw new Error("Les activités ne contiennent pas de correction exploitable");
+  } else if (activityType === "review") {
+    const cards = parseFlashcards(chapter);
+    const due = cards.filter((card) => cardSchedule(card).due <= todayStr());
+    if (!due.length) throw new Error(cards.length
+      ? "Aucune flashcard n’est due pour le moment"
+      : "Génère des flashcards avant de lancer une révision");
+    questions = due
+      .sort((a, b) => cardSchedule(b).lapses - cardSchedule(a).lapses || cardSchedule(a).due.localeCompare(cardSchedule(b).due))
+      .slice(0, 20)
+      .map((card, index) => ({
+        id: `c${index + 1}`,
+        card_id: String(card.card_id || ""),
+        question: String(card.front || ""),
+        answer: String(card.back || ""),
+        hint: String(card.hint || ""),
+        learn: String(card.learn || ""),
+        difficulty: Math.max(1, Math.min(5, Number(card.difficulty) || 3)),
+      }))
+      .filter((q) => q.question && q.answer);
+    if (!questions.length) throw new Error("Les flashcards dues ne contiennent pas de question et réponse");
+  }
+
+  const id = crypto.randomUUID();
+  const now = new Date().toISOString();
+  const subject = await getSubject(env, chapter.subject_id);
+  const content = {
+    questions,
+    ...(activityType === "test" ? {
+      options: {
+        notation: Math.max(1, Math.min(100, Number(body?.notation) || 20)),
+        max_minutes: body?.max_minutes ? Math.max(1, Math.min(600, Number(body.max_minutes) || 60)) : null,
+      },
+    } : {}),
+  };
+  const progress = {
+    queue: questions.map((q) => q.id),
+    attempts_by_id: {},
+    mastered_ids: [],
+    needs_review_ids: [],
+    event_index: 0,
+    history: [],
+  };
+  const metrics = { attempts_total: 0, response_seconds: 0 };
+  await db.prepare(
+    `INSERT INTO learning_sessions
+      (id, subject_id, subject_name, chapter_id, chapter_name, activity_type, method,
+       status, difficulty, question_count, content_json, progress_json, answers_json,
+       metrics_json, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, '[]', ?, ?, ?)`
+  ).bind(
+    id, Number(chapter.subject_id) || null, subject?.subject_name || null,
+    lessonId, chapter.lesson_name || "Chapitre", activityType, method, difficulty,
+    questions.length, JSON.stringify(content), JSON.stringify(progress),
+    JSON.stringify(metrics), now, now,
+  ).run();
+  const session = await getLearningSession(env, id);
+  return { requires_choice: false, session: sessionResponse(session) };
+}
+
+async function resumeLearningSession(env, body) {
+  return sessionResponse(await getLearningSession(env, body?.session_id));
+}
+
+function clampSeconds(value, maximum = 1800) {
+  return Math.max(0, Math.min(maximum, Math.round(Number(value) || 0)));
+}
+
+async function saveSessionEvent(env, session, event, progress, answers, metrics, status = "active") {
+  const db = learningDB(env);
+  const nextIndex = (Number(session.progress?.event_index) || 0) + 1;
+  progress.event_index = nextIndex;
+  const now = new Date().toISOString();
+  await db.batch([
+    db.prepare(
+      `INSERT INTO learning_session_events
+        (session_id, step_index, event_type, question_id, answer_json, is_correct,
+         quality, difficulty, response_seconds, points, feedback, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).bind(
+      session.id, nextIndex, event.event_type, event.question_id || null,
+      event.answer_json || null, event.is_correct == null ? null : Number(event.is_correct),
+      event.quality ?? null, event.difficulty ?? null, event.response_seconds || 0,
+      event.points || 0, event.feedback || null, now,
+    ),
+    db.prepare(
+      `UPDATE learning_sessions SET progress_json = ?, answers_json = ?, metrics_json = ?,
+       duration_seconds = ?, correct_count = ?, status = ?, updated_at = ? WHERE id = ?`
+    ).bind(
+      JSON.stringify(progress), JSON.stringify(answers), JSON.stringify(metrics),
+      Math.max(0, Number(session.duration_seconds) || 0) + (event.response_seconds || 0),
+      progress.mastered_ids.length, status, now, session.id,
+    ),
+  ]);
+  return await getLearningSession(env, session.id);
+}
+
+async function answerLearningSession(env, body) {
+  const session = await getLearningSession(env, body?.session_id);
+  if (session.status !== "active") throw new Error("This learning session is not active");
+  const question = currentSessionQuestion(session);
+  if (!question) throw new Error("There are no questions left in this session");
+  if (String(body?.question_id || "") !== question.id) throw new Error("The current question has changed; resume the session");
+
+  const progress = { ...session.progress };
+  const queue = [...(progress.queue || [])];
+  queue.shift();
+  const attempts = { ...(progress.attempts_by_id || {}) };
+  const attempt = (Number(attempts[question.id]) || 0) + 1;
+  attempts[question.id] = attempt;
+  const responseSeconds = clampSeconds(body?.response_seconds);
+  let quality = null;
+  let result;
+
+  if (session.activity_type === "review") {
+    quality = Number(body?.quality);
+    if (![2, 3, 4, 5].includes(quality)) throw new Error("quality must be 2, 3, 4, or 5");
+    result = {
+      correct: quality >= 3,
+      score: quality === 2 ? 0 : quality === 3 ? 60 : quality === 4 ? 85 : 100,
+      comment: quality === 2 ? "À revoir" : quality === 3 ? "Notion partiellement comprise" : quality === 4 ? "Bien compris" : "Parfaitement maîtrisé",
+      hint: quality < 4 ? question.hint || null : null,
+    };
+  } else {
+    if (!env.AI_CLIENT) throw new Error("AI_CLIENT service binding is not configured");
+    const answer = body?.answer;
+    const answerIsEmpty = answer == null ||
+      (typeof answer === "string" && !answer.trim()) ||
+      (typeof answer === "object" && !Array.isArray(answer) && !Object.keys(answer).length);
+    if (answerIsEmpty) throw new Error("answer is required");
+    result = await feedback(env, {
+      component: question.activity?.component || "exercise",
+      instruction: question.question,
+      expected: question.answer,
+      answer,
+      context: question.explanation,
+    });
+  }
+
+  const correct = !!result.correct;
+  const mastered = new Set(progress.mastered_ids || []);
+  const needsReview = new Set(progress.needs_review_ids || []);
+  if (correct) {
+    mastered.add(question.id);
+    needsReview.delete(question.id);
+  } else {
+    needsReview.add(question.id);
+    if (session.activity_type !== "test" && attempt < 3) queue.splice(Math.min(2, queue.length), 0, question.id);
+  }
+  progress.queue = queue;
+  progress.attempts_by_id = attempts;
+  progress.mastered_ids = [...mastered];
+  progress.needs_review_ids = [...needsReview];
+  const answer = session.activity_type === "review"
+    ? { quality }
+    : typeof body?.answer === "string"
+      ? { text: body.answer.slice(0, 4000) }
+      : body?.answer;
+  const answerRecord = {
+    question_id: question.id,
+    card_id: question.card_id || null,
+    question: question.question,
+    expected: question.answer,
+    answer,
+    attempt,
+    quality,
+    correct,
+    score: Math.max(0, Math.min(100, Number(result.score) || 0)),
+    feedback: String(result.comment || ""),
+    hint: result.hint || null,
+    difficulty: question.difficulty || session.difficulty,
+    response_seconds: responseSeconds,
+  };
+  const answers = [...(session.answers || []), answerRecord];
+  const metrics = {
+    ...(session.metrics || {}),
+    attempts_total: (Number(session.metrics?.attempts_total) || 0) + 1,
+    response_seconds: (Number(session.metrics?.response_seconds) || 0) + responseSeconds,
+  };
+  const updated = await saveSessionEvent(env, session, {
+    event_type: "answer",
+    question_id: question.id,
+    answer_json: JSON.stringify(answerRecord),
+    is_correct: correct,
+    quality,
+    difficulty: answerRecord.difficulty,
+    response_seconds: responseSeconds,
+    points: correct ? answerRecord.difficulty * 2 : 0,
+    feedback: answerRecord.feedback.slice(0, 1000),
+  }, progress, answers, metrics);
+  return {
+    session: sessionResponse(updated),
+    result: answerRecord,
+    complete: !updated.progress.queue.length,
+    current_question: currentSessionQuestion(updated),
+  };
+}
+
+async function checkpointLearningSession(env, body) {
+  const session = await getLearningSession(env, body?.session_id);
+  if (session.status !== "active") throw new Error("This learning session is not active");
+  const progressText = JSON.stringify(body?.progress || {});
+  const answersText = JSON.stringify(body?.answers || []);
+  if (progressText.length > 30000 || answersText.length > 30000) throw new Error("Session checkpoint is too large");
+  const progress = { ...session.progress, ...(body?.progress || {}) };
+  const answers = Array.isArray(body?.answers) ? body.answers.slice(-100) : session.answers;
+  const responseSeconds = clampSeconds(body?.response_seconds, 300);
+  const metrics = {
+    ...(session.metrics || {}),
+    response_seconds: (Number(session.metrics?.response_seconds) || 0) + responseSeconds,
+  };
+  const updated = await saveSessionEvent(env, session, {
+    event_type: "checkpoint",
+    answer_json: JSON.stringify({ checkpoint: true }),
+    response_seconds: responseSeconds,
+    feedback: "progress saved",
+  }, progress, answers, metrics);
+  return sessionResponse(updated);
+}
+
+async function finishLearningSession(env, body) {
+  const session = await getLearningSession(env, body?.session_id);
+  if (session.status === "awaiting_save") return sessionResponse(session);
+  if (session.status !== "active") throw new Error("This learning session cannot be finished");
+  if (session.progress?.queue?.length && session.activity_type !== "test") {
+    throw new Error("Complete the remaining questions before finishing");
+  }
+  const chapter = await getChapter(env, session.chapter_id);
+  if (!chapter) throw new Error("Chapter not found");
+  const answers = session.answers || [];
+  const guidedHistory = session.activity_type === "guided" && Array.isArray(session.progress?.history)
+    ? session.progress.history
+    : [];
+  if (!answers.length && !guidedHistory.length && session.activity_type !== "test") {
+    throw new Error("There is no session activity to summarize");
+  }
+  const transcript = session.activity_type === "guided"
+    ? guidedHistory.map((h) => `${h.role === "user" ? "Student" : "Tutor"}: ${String(h.content || "")}`).join("\n").slice(-12000)
+    : answers.length ? answers.map((a, i) =>
+      `${i + 1}. ${a.question}\nStudent: ${typeof a.answer === "string" ? a.answer : a.answer?.text || a.answer?.quality || JSON.stringify(a.answer)}\nExpected: ${JSON.stringify(a.expected)}\nFeedback: ${a.feedback}`
+    ).join("\n\n").slice(-12000) : "(aucune réponse n’a été donnée avant la fin du temps imparti)";
+  const prompt = `Tu es un analyste pédagogique. Résume cette séance en français à partir des réponses réellement données.
+Réponds uniquement en JSON strict :
+{"summary":"2-3 phrases","strengths":["..."],"weaknesses":["..."],"next_step":"...","score":0}
+score est une estimation de la maîtrise observée de 0 à 100.
+N'invente aucun résultat non présent dans les réponses.
+
+Chapitre : ${session.chapter_name}
+Activité : ${session.activity_type} / ${session.method}
+Réponses :
+${transcript}`;
+  const parsed = extractJSON(await fastAI(env, prompt, 1500));
+  const summary = String(parsed?.summary || "").trim();
+  if (!summary) throw new Error("L’IA n’a pas produit de bilan de séance valide");
+  const parsedScore = typeof parsed?.score === "number" ? parsed.score : Number.NaN;
+  if (session.activity_type === "guided" &&
+      (!Number.isFinite(parsedScore) || parsedScore < 0 || parsedScore > 100)) {
+    throw new Error("L’IA n’a pas produit de score de maîtrise valide");
+  }
+  const questionCount = session.activity_type === "guided"
+    ? guidedHistory.filter((h) => h.role === "user").length
+    : session.content?.questions?.length || answers.length;
+  const finalAnswers = new Map();
+  if (session.activity_type !== "guided") {
+    for (const answer of answers) finalAnswers.set(answer.question_id, answer);
+  }
+  const score = session.activity_type === "guided"
+    ? Math.round(parsedScore)
+    : questionCount
+      ? Math.round([...finalAnswers.values()].reduce((sum, item) => sum + (Number(item.score) || 0), 0) / questionCount)
+      : 0;
+  const correctCount = session.activity_type === "guided"
+    ? Math.round(questionCount * score / 100)
+    : session.activity_type === "test"
+      ? [...finalAnswers.values()].filter((item) => item.correct).length
+      : (session.progress?.mastered_ids || []).length;
+  const duration = Math.max(0, Number(session.duration_seconds) || 0);
+  const answeredDifficulty = [...finalAnswers.values()].reduce(
+    (sum, item) => sum + (Number(item.difficulty) || Number(session.difficulty) || 1), 0,
+  );
+  const averageDifficulty = questionCount
+    ? (answeredDifficulty + Math.max(0, questionCount - finalAnswers.size) * (Number(session.difficulty) || 1)) / questionCount
+    : Number(session.difficulty) || 1;
+  const points = Math.max(0, correctCount * 10 + Math.round(score / 5) +
+    Math.min(5, Math.floor(duration / 120)) + Math.round(averageDifficulty));
+  const metrics = {
+    ...(session.metrics || {}),
+    debrief: {
+      summary,
+      strengths: Array.isArray(parsed.strengths) ? parsed.strengths.slice(0, 8) : [],
+      weaknesses: Array.isArray(parsed.weaknesses) ? parsed.weaknesses.slice(0, 8) : [],
+      next_step: String(parsed.next_step || ""),
+    },
+  };
+  const now = new Date().toISOString();
+  await learningDB(env).prepare(
+    `UPDATE learning_sessions SET status = 'awaiting_save', correct_count = ?, question_count = ?,
+     score = ?, points = ?, summary = ?, metrics_json = ?, completed_at = ?, updated_at = ?
+     WHERE id = ? AND status = 'active'`
+  ).bind(correctCount, questionCount, score, points, summary, JSON.stringify(metrics), now, now, session.id).run();
+  return sessionResponse(await getLearningSession(env, session.id));
+}
+
+async function saveLearningSession(env, body) {
+  const session = await getLearningSession(env, body?.session_id);
+  if (session.status === "saved") return sessionResponse(session);
+  if (session.status !== "awaiting_save") throw new Error("Finish the session before saving it");
+
+  if (session.activity_type === "review") {
+    const chapter = await getChapter(env, session.chapter_id);
+    if (!chapter) throw new Error("Chapter not found");
+    const raw = typeof chapter.flashcards === "string"
+      ? JSON.parse(chapter.flashcards || "{}")
+      : (chapter.flashcards || {});
+    const cards = parseFlashcards(chapter);
+    const grades = new Map();
+    for (const answer of session.answers || []) {
+      if (answer.card_id && answer.quality != null) grades.set(String(answer.card_id), answer);
+    }
+    for (const [cardId, result] of grades) {
+      const card = cards.find((item) => String(item.card_id) === cardId);
+      if (!card) continue;
+      const applied = Array.isArray(card.reviewed_session_ids) ? card.reviewed_session_ids : [];
+      if (applied.includes(session.id)) continue;
+      applyGrade(card, result.quality);
+      card.reviewed_session_ids = [...applied, session.id].slice(-30);
+    }
+    if (grades.size) {
+      await updateChapter(env, session.chapter_id, {
+        flashcards: JSON.stringify({ ...raw, cards, reviewed_at: new Date().toISOString() }),
+      });
+    }
+  }
+
+  const now = new Date().toISOString();
+  await learningDB(env).prepare(
+    "UPDATE learning_sessions SET status = 'saved', saved_at = ?, updated_at = ? WHERE id = ? AND status = 'awaiting_save'"
+  ).bind(now, now, session.id).run();
+  return sessionResponse(await getLearningSession(env, session.id));
+}
+
+async function discardLearningSession(env, body) {
+  const db = learningDB(env);
+  const session = await getLearningSession(env, body?.session_id);
+  if (session.status === "saved") throw new Error("A saved session cannot be discarded");
+  await db.batch([
+    db.prepare("DELETE FROM learning_session_events WHERE session_id = ?").bind(session.id),
+    db.prepare("DELETE FROM learning_sessions WHERE id = ?").bind(session.id),
+  ]);
+  return { deleted: true, session_id: session.id };
+}
+
 function validDayKey(value) {
   const day = String(value || "");
   if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return false;
@@ -1292,9 +1794,14 @@ ${clip(ch.teacher_notes, 4000) || "(none)"}`;
 }
 
 export async function LearningFunction(env, subpath, method, body) {
-  if (!env.AI_CLIENT) throw new Error("AI_CLIENT service binding is not configured");
-  if (env.subjects_data) await ensureChapterColumns(env.subjects_data).catch(() => {});
   const action = String(subpath || "").replace(/^\/+|\/+$/g, "") || "";
+  const needsAI = [
+    "course-plan", "course-section", "flashcards", "synthesis", "activities",
+    "feedback", "ask", "test-report", "ai-comment", "ai-fill", "learn",
+    "learn-debrief", "edit-course", "clean-lesson", "session-finish",
+  ].includes(action) || (action === "session-start" && body?.activity_type === "exercise");
+  if (needsAI && !env.AI_CLIENT) throw new Error("AI_CLIENT service binding is not configured");
+  if (env.subjects_data) await ensureChapterColumns(env.subjects_data).catch(() => {});
   if (action === "synthesis" && !env.subjects_data) throw new Error("subjects_data D1 binding is not configured");
 
   switch (action) {
@@ -1304,6 +1811,14 @@ export async function LearningFunction(env, subpath, method, body) {
     case "flashcards": return await flashcards(env, body);
     case "review-status": return await reviewStatus(env, body);
     case "review-log": return await reviewLog(env, body);
+    case "sessions": return await chapterSessionHistory(env, body);
+    case "session-start": return await startLearningSession(env, body);
+    case "session-resume": return await resumeLearningSession(env, body);
+    case "session-answer": return await answerLearningSession(env, body);
+    case "session-checkpoint": return await checkpointLearningSession(env, body);
+    case "session-finish": return await finishLearningSession(env, body);
+    case "session-save": return await saveLearningSession(env, body);
+    case "session-discard": return await discardLearningSession(env, body);
     case "synthesis": return await synthesis(env, body);
     case "activities": return await activities(env, body);
     case "feedback": return await feedback(env, body);
