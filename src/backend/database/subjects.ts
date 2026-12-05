@@ -9,6 +9,97 @@
 
 const SUBJECT_DEFAULTS = { methods: "[]" };
 const CHAPTER_DEFAULTS = { is_method: 0, is_yearly: 0 };
+const COURSE_DAY = /^\d{4}-\d{2}-\d{2}$/;
+
+function validCourseDay(value) {
+  const day = String(value || "").slice(0, 10);
+  if (!COURSE_DAY.test(day)) return "";
+  const date = new Date(`${day}T00:00:00.000Z`);
+  return Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== day ? "" : day;
+}
+
+function todayCourseDay() {
+  return new Date().toISOString().slice(0, 10);
+}
+
+export function parseCourseDays(value: unknown, fallbackDate = ""): Record<string, string> {
+  let parsed = value;
+  if (typeof value === "string") {
+    try { parsed = JSON.parse(value); } catch { parsed = null; }
+  }
+
+  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+    const courseMap = parsed as Record<string, unknown>;
+    const entries = Object.entries(courseMap);
+    const hasDateKey = entries.some(([key]) => validCourseDay(key));
+    if (hasDateKey || typeof courseMap.legacy === "string") {
+      const days: Record<string, string> = {};
+      for (const [key, content] of entries) {
+        const day = validCourseDay(key);
+        if (day && content != null) days[day] = typeof content === "string" ? content : JSON.stringify(content);
+      }
+      if (typeof courseMap.legacy === "string" && courseMap.legacy.trim()) days.legacy = courseMap.legacy;
+      return days;
+    }
+  }
+
+  const text = typeof value === "string" ? value : value == null ? "" : JSON.stringify(value);
+  if (!text.trim()) return {};
+  return { [validCourseDay(fallbackDate) || "legacy"]: text };
+}
+
+export function serializeCourseDays(value, fallbackDate = "") {
+  const days = parseCourseDays(value, fallbackDate);
+  return Object.keys(days).length ? JSON.stringify(days) : "";
+}
+
+export function normalizeFlashcards(value, lessonId) {
+  let parsed = value;
+  if (typeof value === "string") {
+    try { parsed = JSON.parse(value); } catch { return null; }
+  }
+  const wrapper = Array.isArray(parsed) ? {} : parsed;
+  const sourceCards = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.cards) ? parsed.cards : null;
+  if (!sourceCards) return null;
+
+  const cards = sourceCards.map((card, index) => {
+    const item = card && typeof card === "object" && !Array.isArray(card) ? card : {};
+    const front = String(item.front ?? item.question ?? "");
+    const tags = Array.isArray(item.tags) ? item.tags : [];
+    return {
+      ...item,
+      card_id: String(item.card_id || item.id || `lesson-${lessonId}-card-${index + 1}`),
+      learn: String(item.learn ?? item.topic ?? tags[0] ?? ""),
+      front,
+      back: String(item.back ?? item.answer ?? ""),
+      hint: String(item.hint ?? ""),
+      ai_commentary: String(item.ai_commentary ?? item.ai_comment ?? item.commentary ?? ""),
+    };
+  });
+  return { ...(wrapper && !Array.isArray(wrapper) ? wrapper : {}), cards };
+}
+
+async function normalizeChapterLearningData(db, rows) {
+  const updates = [];
+  for (const row of rows) {
+    const normalizedBody = serializeCourseDays(row.body, row.session_date);
+    if (normalizedBody && normalizedBody !== row.body) {
+      row.body = normalizedBody;
+      updates.push(db.prepare("UPDATE chapters SET body = ? WHERE lesson_id = ?").bind(normalizedBody, row.lesson_id));
+    }
+
+    const normalizedFlashcards = normalizeFlashcards(row.flashcards, row.lesson_id);
+    if (normalizedFlashcards) {
+      const serialized = JSON.stringify(normalizedFlashcards);
+      if (serialized !== row.flashcards) {
+        row.flashcards = serialized;
+        updates.push(db.prepare("UPDATE chapters SET flashcards = ? WHERE lesson_id = ?").bind(serialized, row.lesson_id));
+      }
+    }
+  }
+  if (updates.length) await db.batch(updates);
+  return rows;
+}
 
 // Subject-level extras (teacher expectations for the whole subject).
 const SUBJECT_EXTRA_COLUMNS = [
@@ -115,6 +206,7 @@ export async function SubjectsFunction(env, subpath, method, body) {
       } else if (body?.all_chapters) {
         chapters = (await db.prepare("SELECT * FROM chapters ORDER BY subject_id, lesson_id").all()).results || [];
       }
+      await normalizeChapterLearningData(db, chapters);
       return { subjects, chapters };
     }
 
@@ -154,6 +246,11 @@ export async function SubjectsFunction(env, subpath, method, body) {
         throw new Error("subject_id is required for a chapter");
       }
       fields.subject_id = Number(fields.subject_id);
+      if (fields.body !== undefined) {
+        const sessionDate = validCourseDay(fields.session_date) || todayCourseDay();
+        fields.body = serializeCourseDays(fields.body, sessionDate);
+        if (fields.body && !fields.session_date) fields.session_date = sessionDate;
+      }
       await insertRow(db, "chapters", "lesson_id", { ...fields, lesson_id: id }, CHAPTER_DEFAULTS);
       const row = await db.prepare("SELECT * FROM chapters WHERE lesson_id = ?").bind(id).first();
       return { created: true, chapter: row };
@@ -164,6 +261,37 @@ export async function SubjectsFunction(env, subpath, method, body) {
       const clean = pickFields(body?.fields || {}, cols);
       delete clean.lesson_id;
       if (clean.subject_id !== undefined) clean.subject_id = Number(clean.subject_id);
+      if (clean.body !== undefined || clean.session_date !== undefined) {
+        const existing = await db.prepare("SELECT body, session_date FROM chapters WHERE lesson_id = ?")
+          .bind(Number(body?.lesson_id)).first();
+        if (!existing) throw new Error("Chapter not found");
+        const fallbackDate = validCourseDay(clean.session_date ?? existing.session_date) || todayCourseDay();
+        if (clean.body !== undefined) {
+          clean.body = serializeCourseDays(clean.body, fallbackDate);
+          if (clean.body && typeof (body?.fields || {}).body === "string") {
+            const incoming = String((body?.fields || {}).body);
+            let incomingParsed = null;
+            try { incomingParsed = JSON.parse(incoming); } catch {}
+            const isDateMap = incomingParsed && typeof incomingParsed === "object" &&
+              !Array.isArray(incomingParsed) &&
+              Object.keys(incomingParsed).some((key) => validCourseDay(key));
+            if (!isDateMap) {
+              const days = parseCourseDays(existing.body, existing.session_date);
+              days[fallbackDate] = incoming;
+              clean.body = JSON.stringify(days);
+            }
+          }
+        } else if (clean.session_date) {
+          const previousDate = validCourseDay(existing.session_date);
+          const nextDate = validCourseDay(clean.session_date);
+          const days = parseCourseDays(existing.body, previousDate);
+          if (previousDate && nextDate && previousDate !== nextDate && days[previousDate] && !days[nextDate]) {
+            days[nextDate] = days[previousDate];
+            delete days[previousDate];
+            clean.body = JSON.stringify(days);
+          }
+        }
+      }
       const keys = Object.keys(clean);
       if (!keys.length) throw new Error("No writable fields provided");
       await db.prepare(`UPDATE chapters SET ${keys.map((k) => `${k} = ?`).join(", ")} WHERE lesson_id = ?`)

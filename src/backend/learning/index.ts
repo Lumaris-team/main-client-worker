@@ -2,7 +2,9 @@
 // Backed by `subjects_data` (chapters + generation_jobs) and Workers AI.
 
 import { aiRun } from "../ai_client.js";
-import { ensureChapterColumns } from "../database/subjects.js";
+import {
+  ensureChapterColumns, normalizeFlashcards, parseCourseDays, serializeCourseDays,
+} from "../database/subjects.js";
 
 const MODEL = "@cf/openai/gpt-oss-120b";
 const FALLBACK_MODEL = "@cf/openai/gpt-oss-20b";
@@ -75,12 +77,38 @@ function extractJSON(text): any {
 }
 
 function chapterSource(ch) {
+  const course = Object.entries(parseCourseDays(ch.body, ch.session_date))
+    .map(([day, content]) => `=== COURSE ${day === "legacy" ? "(date inconnue)" : day} ===\n${content}`)
+    .join("\n\n");
   return [
     ch.teacher_notes && `=== TEACHER NOTES (how the teacher tests & her expectations) ===\n${ch.teacher_notes}`,
     ch.raw_lessons && `=== RAW LESSONS ===\n${ch.raw_lessons}`,
     ch.raw_recorded_lessons && `=== RECORDED LESSONS ===\n${ch.raw_recorded_lessons}`,
-    ch.body && `=== EXISTING COURSE ===\n${ch.body}`,
+    course && `=== EXISTING COURSE ===\n${course}`,
   ].filter(Boolean).join("\n\n") || "";
+}
+
+function courseDayFor(ch) {
+  const days = Object.keys(parseCourseDays(ch?.body, ch?.session_date))
+    .filter((day) => /^\d{4}-\d{2}-\d{2}$/.test(day))
+    .sort();
+  const sessionDay = String(ch?.session_date || "").slice(0, 10);
+  return /^\d{4}-\d{2}-\d{2}$/.test(sessionDay) ? sessionDay : days.at(-1) || todayStr();
+}
+
+function normalizedCards(cards, lessonId, sourceDate = "") {
+  return normalizeFlashcards({
+    cards: cards.map((card, index) => ({
+      ...card,
+      card_id: card?.card_id || crypto.randomUUID(),
+      learn: card?.learn || card?.tags?.[0] || "",
+      front: card?.front || card?.question || "",
+      back: card?.back || card?.answer || "",
+      hint: card?.hint || "",
+      ai_commentary: card?.ai_commentary || card?.commentary || "",
+      source_date: card?.source_date || sourceDate,
+    })),
+  }, lessonId)?.cards || [];
 }
 
 function truncate(text, max) {
@@ -205,8 +233,10 @@ ABSOLUTE RULES:
   // the leading heading from the content to avoid a duplicated title.
   const text = content.trim().replace(/^#{1,4}\s+[^\n]*\n+/, "");
   const header = `\n\n## ${sections[i].title}\n\n`;
-  const newBody = (ch.body || "") + header + text + "\n";
-  await updateChapter(env, job.lesson_id, { body: newBody });
+  const days = parseCourseDays(ch.body, ch.session_date);
+  const courseDay = courseDayFor(ch);
+  days[courseDay] = `${days[courseDay] || ""}${header}${text}\n`;
+  await updateChapter(env, job.lesson_id, { body: serializeCourseDays(days, courseDay) });
 
   payload.done[i] = true;
   const allDone = payload.done.every(Boolean);
@@ -244,26 +274,25 @@ async function flashcards(env, body) {
   const prompt = `You are an expert flashcard designer. From the course material below, create EVERY flashcard needed to memorize it — miss nothing: definitions, formulas, dates, names, mechanisms, comparisons, exceptions.${focusBlock}
 
 Respond with STRICT JSON only:
-{"flashcards": [{"front": "question or cloze (use ___ for hidden parts)", "back": "complete answer", "tags": ["topic"], "difficulty": "easy|medium|hard", "kind": "qa|cloze|reverse|formula|concept"}]}
+{"flashcards": [{"learn": "notion or skill this card teaches", "front": "question or cloze (use ___ for hidden parts)", "back": "complete answer", "hint": "short optional clue", "ai_commentary": "brief pedagogical note about the key idea or common trap", "tags": ["topic"], "difficulty": "easy|medium|hard", "kind": "qa|cloze|reverse|formula|concept"}]}
 
 Rules:
 - Cover ALL sections and ALL key facts of the source.
 - Vary kinds: question/answer, cloze deletion, reversed (definition → term), formulas, comprehension ("why is X true?").
+- Every card must include learn, front, back, hint and ai_commentary. Use an empty hint only when no useful clue exists.
 - At least 15 cards; more if the source is rich. No duplicates.
 - JSON only, no markdown.`;
 
   const raw = await ai(env, `${prompt}\n\n=== COURSE ===\n${source}`, 8000);
   const parsed = extractJSON(raw);
-  const cards = Array.isArray(parsed?.flashcards) ? parsed.flashcards : (Array.isArray(parsed) ? parsed : null);
-  if (!cards?.length) throw new Error("AI did not return valid flashcards");
+  const generated = Array.isArray(parsed?.flashcards) ? parsed.flashcards : (Array.isArray(parsed) ? parsed : null);
+  if (!generated?.length) throw new Error("AI did not return valid flashcards");
+  const cards = normalizedCards(generated, ch.lesson_id, courseDayFor(ch));
 
   // append=true → merge into existing cards (dedup by front) instead of replacing.
   if (body?.append) {
-    let existing = [];
-    try {
-      const prev = typeof ch.flashcards === "string" ? JSON.parse(ch.flashcards) : ch.flashcards;
-      if (Array.isArray(prev?.cards)) existing = prev.cards;
-    } catch {}
+    const previous = normalizeFlashcards(ch.flashcards, ch.lesson_id);
+    const existing = previous?.cards || [];
     const seen = new Set(existing.map((c) => String(c?.front || "").trim().toLowerCase()).filter(Boolean));
     const fresh = cards.filter((c) => {
       const k = String(c?.front || "").trim().toLowerCase();
@@ -272,7 +301,7 @@ Rules:
       return true;
     });
     const merged = [...existing, ...fresh];
-    await updateChapter(env, body.lesson_id, { flashcards: JSON.stringify({ cards: merged, generated_at: new Date().toISOString() }) });
+    await updateChapter(env, body.lesson_id, { flashcards: JSON.stringify({ ...(previous || {}), cards: merged, generated_at: new Date().toISOString() }) });
     return { count: merged.length, added: fresh.length };
   }
 
@@ -291,10 +320,7 @@ function todayStr(offsetDays = 0) {
 }
 
 function parseFlashcards(ch) {
-  try {
-    const p = typeof ch.flashcards === "string" ? JSON.parse(ch.flashcards) : ch.flashcards;
-    return Array.isArray(p?.cards) ? p.cards : [];
-  } catch { return []; }
+  return normalizeFlashcards(ch?.flashcards, ch?.lesson_id)?.cards || [];
 }
 
 function cardSchedule(c) {
@@ -354,15 +380,18 @@ async function reviewLog(env, body) {
   if (!cards.length) throw new Error("No flashcards on this chapter");
 
   const byFront = new Map();
+  const byId = new Map();
   for (const c of cards) {
     const k = String(c?.front || "").trim().toLowerCase();
     if (k && !byFront.has(k)) byFront.set(k, c);
+    if (c?.card_id) byId.set(String(c.card_id), c);
   }
 
-  // grades: [{front, q}] — later entries win for duplicate fronts.
+  // Grades may identify a card by stable ID; legacy clients can still use front.
   let updated = 0;
   for (const g of Array.isArray(body?.grades) ? body.grades : []) {
-    const card = byFront.get(String(g?.front || "").trim().toLowerCase());
+    const card = (g?.card_id && byId.get(String(g.card_id))) ||
+      byFront.get(String(g?.front || "").trim().toLowerCase());
     const q = Number(g?.q);
     if (!card || !Number.isFinite(q)) continue;
     applyGrade(card, q);
@@ -376,6 +405,209 @@ async function reviewLog(env, body) {
     });
   }
   return { ...cardStats(cards), updated };
+}
+
+function validDayKey(value) {
+  const day = String(value || "");
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return false;
+  const date = new Date(`${day}T00:00:00.000Z`);
+  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === day;
+}
+
+function dayOffset(day, offset) {
+  const date = new Date(`${day}T12:00:00.000Z`);
+  date.setUTCDate(date.getUTCDate() + offset);
+  return date.toISOString().slice(0, 10);
+}
+
+async function synthesis(env, body) {
+  const amount = Math.min(365, Math.max(1, Math.round(Number(body?.amount) || 1)));
+  const unit = body?.unit === "days" ? "days" : "weeks";
+  const days = Math.min(365, amount * (unit === "weeks" ? 7 : 1));
+  const through = todayStr();
+  const from = dayOffset(through, -(days - 1));
+  const mode = body?.mode === "flashcards" ? "flashcards" : "exercises";
+  const subjectId = Number(body?.subject_id) || 0;
+  const query = subjectId
+    ? env.subjects_data.prepare("SELECT * FROM chapters WHERE subject_id = ? ORDER BY lesson_id").bind(subjectId)
+    : env.subjects_data.prepare("SELECT * FROM chapters ORDER BY subject_id, lesson_id");
+  const chapters = (await query.all()).results || [];
+  const subjectRows = (await env.subjects_data.prepare("SELECT subject_id, subject_name FROM subjects").all()).results || [];
+  const subjectNames = new Map(subjectRows.map((row) => [Number(row.subject_id), row.subject_name || ""]));
+  const entries = [];
+  let undatedCount = 0;
+
+  for (const chapter of chapters) {
+    const courseDays = parseCourseDays(chapter.body, chapter.session_date);
+    if (courseDays.legacy?.trim()) undatedCount++;
+    for (const [date, content] of Object.entries(courseDays)) {
+      if (!validDayKey(date) || date < from || date > through || !String(content).trim()) continue;
+      entries.push({
+        lesson_id: Number(chapter.lesson_id),
+        lesson_name: chapter.lesson_name || "Chapitre",
+        subject_id: Number(chapter.subject_id),
+        subject_name: subjectNames.get(Number(chapter.subject_id)) || "",
+        date,
+        content: String(content).trim(),
+      });
+    }
+  }
+  if (!entries.length) {
+    throw new Error(`Aucun cours daté trouvé du ${from} au ${through}. Ajoutez une date de séance aux cours pour les inclure dans la synthèse.`);
+  }
+
+  const source = truncate(entries.map((entry) =>
+    `=== ${entry.date} · ${entry.subject_name} · ${entry.lesson_name} (lesson_id=${entry.lesson_id}) ===\n${entry.content}`
+  ).join("\n\n"), 32000);
+  const datedEntries = entries.map(({ lesson_id, lesson_name, subject_name, date }) =>
+    ({ lesson_id, lesson_name, subject_name, date }));
+
+  if (mode === "exercises") {
+    const prompt = `Tu es un tuteur scolaire. À partir exclusivement des cours ci-dessous, prépare une révision globale en français.
+Réponds uniquement en JSON strict :
+{"summary":"synthèse organisée des notions essentielles","exercises":[{"question":"question de rappel actif ou exercice court","answer":"réponse complète et vérifiable","hint":"indice facultatif","source_date":"AAAA-MM-JJ","source_lesson_id":1}]}
+Règles :
+- Résume toutes les séances et garde les notions, définitions, méthodes, exceptions et formules importantes.
+- Crée 5 à 10 exercices rapides, variés et faisables sans support; couvre toutes les dates et matières présentes.
+- Les réponses doivent être exactes selon les sources; n'invente aucune information.
+- source_date et source_lesson_id doivent correspondre à une séance listée dans le contenu.
+- JSON seulement, sans markdown.`;
+    const parsed = extractJSON(await ai(env, `${prompt}\n\n=== COURS ===\n${source}`, 7000));
+    const exercises = Array.isArray(parsed?.exercises) ? parsed.exercises : [];
+    if (!String(parsed?.summary || "").trim() || !exercises.length) {
+      throw new Error("L'IA n'a pas produit une synthèse et des exercices valides");
+    }
+    const normalizedExercises = exercises.map((exercise) => ({
+      question: String(exercise?.question || ""),
+      answer: String(exercise?.answer || ""),
+      hint: String(exercise?.hint || ""),
+      source_date: validDayKey(exercise?.source_date) ? exercise.source_date : "",
+      source_lesson_id: Number(exercise?.source_lesson_id) || 0,
+    })).filter((exercise) => exercise.question && exercise.answer);
+    if (!normalizedExercises.length) throw new Error("L'IA n'a pas produit d'exercices utilisables");
+    return {
+      method: "global_synthesis",
+      mode,
+      from,
+      through,
+      days,
+      lessons: datedEntries,
+      undated_count: undatedCount,
+      summary: String(parsed.summary).trim(),
+      exercises: normalizedExercises,
+    };
+  }
+
+  const selectedLessonIds = new Set(entries.map((entry) => entry.lesson_id));
+  const selectedChapters = chapters.filter((chapter) => selectedLessonIds.has(Number(chapter.lesson_id)));
+  const existingCards = [];
+  for (const chapter of selectedChapters) {
+    const lessonEntries = entries.filter((entry) => entry.lesson_id === Number(chapter.lesson_id));
+    const defaultDate = lessonEntries[0]?.date || courseDayFor(chapter);
+    for (const card of parseFlashcards(chapter)) {
+      if (validDayKey(card.source_date) && !lessonEntries.some((entry) => entry.date === card.source_date)) continue;
+      existingCards.push({
+        ...card,
+        source_lesson_id: Number(chapter.lesson_id),
+        source_lesson_name: chapter.lesson_name || "Chapitre",
+        source_date: validDayKey(card.source_date) && lessonEntries.some((entry) => entry.date === card.source_date)
+          ? card.source_date : defaultDate,
+      });
+    }
+  }
+  const coveredSessions = new Set(existingCards.map((card) => `${card.source_lesson_id}:${card.source_date}`));
+  const missingEntries = entries.filter((entry) => !coveredSessions.has(`${entry.lesson_id}:${entry.date}`));
+
+  const summaryAndCards = missingEntries.length
+    ? `{"summary":"synthèse organisée des notions essentielles","flashcards":[{"source_lesson_id":1,"source_date":"AAAA-MM-JJ","learn":"notion apprise","front":"question","back":"réponse complète","hint":"indice","ai_commentary":"note pédagogique"}]}`
+    : `{"summary":"synthèse organisée des notions essentielles"}`;
+  const missingSessionList = missingEntries.map((entry) =>
+    `${entry.date} · ${entry.subject_name} · ${entry.lesson_name} (lesson_id=${entry.lesson_id})`
+  ).join("\n");
+  const cardRules = missingEntries.length
+    ? `- Génère des flashcards uniquement pour ces séances qui n'ont pas encore de cartes :
+${missingSessionList}
+- Chaque flashcard doit contenir source_lesson_id, source_date, learn, front, back, hint et ai_commentary.
+- source_lesson_id et source_date doivent correspondre à une séance présente dans les sources.
+- La note IA explique brièvement l'idée clé ou le piège testé.`
+    : "";
+  const prompt = `Tu es un tuteur scolaire. Résume en français les séances ci-dessous sans ajouter de connaissances externes.
+Réponds uniquement en JSON strict avec cette forme : ${summaryAndCards}
+Règles :
+- Le résumé couvre toutes les séances, notions, définitions, méthodes, exceptions et formules importantes.
+- N'invente aucune information.
+${cardRules}
+- JSON seulement, sans markdown.`;
+  const parsed = extractJSON(await ai(env, `${prompt}\n\n=== COURS ===\n${source}`, missingEntries.length ? 8000 : 4000));
+  if (!String(parsed?.summary || "").trim()) throw new Error("L'IA n'a pas produit de synthèse valide");
+
+  const cardsByLesson = new Map();
+  for (const card of existingCards) {
+    const key = Number(card.source_lesson_id);
+    if (!cardsByLesson.has(key)) cardsByLesson.set(key, []);
+    cardsByLesson.get(key).push(card);
+  }
+
+  if (missingEntries.length) {
+    const allowed = new Map(missingEntries.map((entry) => [`${entry.lesson_id}:${entry.date}`, entry]));
+    const generated = Array.isArray(parsed?.flashcards) ? parsed.flashcards : [];
+    const byLesson = new Map();
+    for (const rawCard of generated) {
+      const lessonId = Number(rawCard?.source_lesson_id);
+      const date = String(rawCard?.source_date || "");
+      const entry = allowed.get(`${lessonId}:${date}`);
+      if (!entry) continue;
+      const card = normalizedCards([rawCard], entry.lesson_id, entry.date)[0];
+      card.source_date = entry.date;
+      if (!byLesson.has(entry.lesson_id)) byLesson.set(entry.lesson_id, []);
+      byLesson.get(entry.lesson_id).push(card);
+    }
+
+    for (const [lessonId, fresh] of byLesson) {
+      const chapter = selectedChapters.find((item) => Number(item.lesson_id) === lessonId);
+      if (!chapter) continue;
+      const previous = normalizeFlashcards(chapter.flashcards, chapter.lesson_id) || { cards: [] };
+      const seen = new Set(previous.cards.map((card) => String(card.front || "").trim().toLowerCase()));
+      const merged = [...previous.cards, ...fresh.filter((card) => {
+        const key = String(card.front || "").trim().toLowerCase();
+        if (!key || seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      })];
+      await updateChapter(env, chapter.lesson_id, {
+        flashcards: JSON.stringify({ ...previous, cards: merged, generated_at: new Date().toISOString() }),
+      });
+      const selectedFresh = fresh.filter((card) => {
+        const key = String(card.front || "").trim().toLowerCase();
+        return key && !previous.cards.some((existing) =>
+          String(existing.front || "").trim().toLowerCase() === key
+        );
+      }).map((card) => ({
+        ...card,
+        source_lesson_id: Number(chapter.lesson_id),
+        source_lesson_name: chapter.lesson_name || "Chapitre",
+        source_date: card.source_date || entries.find((entry) => entry.lesson_id === Number(chapter.lesson_id))?.date || "",
+      }));
+      cardsByLesson.set(Number(chapter.lesson_id), [
+        ...(cardsByLesson.get(Number(chapter.lesson_id)) || []),
+        ...selectedFresh,
+      ]);
+    }
+  }
+
+  const cards = [...cardsByLesson.values()].flat();
+  if (!cards.length) throw new Error("Aucune flashcard disponible dans la période sélectionnée");
+  return {
+    method: "global_synthesis",
+    mode,
+    from,
+    through,
+    days,
+    lessons: datedEntries,
+    undated_count: undatedCount,
+    summary: String(parsed.summary).trim(),
+    cards,
+  };
 }
 
 const ACTIVITY_SPEC = `Each activity: {"id":"a1","component":"<one of: ${COMPONENTS.join(", ")}>","title":"...","instruction":"what the student must do","payload":{...component-specific data...},"answer":{...expected answer data...},"explanation":"why the answer is correct"}.
@@ -966,6 +1198,10 @@ async function editCourse(env, body) {
   const allowRaw = targets.has("raw_lessons");
   const allowFlash = targets.has("flashcards");
   if (!allowBody && !allowRaw && !allowFlash) throw new Error("Pick at least one target");
+  const courseDays = parseCourseDays(ch.body, ch.session_date);
+  const courseDate = /^\d{4}-\d{2}-\d{2}$/.test(String(body?.course_date || ""))
+    ? String(body.course_date) : courseDayFor(ch);
+  const currentCourse = courseDays[courseDate] || "";
 
   const clip = (s, n) => {
     const t = String(s ?? "");
@@ -1008,7 +1244,7 @@ Respond with STRICT JSON only, no markdown:
 {"changes":{"body":"<full new body or null>","raw_lessons":"<full new raw text or null>","flashcards":{"update":true|false,"reason":"<one line or null>"}},"summary":"<1-2 sentences in French explaining what you changed>"}
 
 === CURRENT COURSE BODY ===
-${clip(ch.body, 80000)}
+${clip(currentCourse, 80000)}
 
 === RAW LESSON TEXT ===
 ${clip([ch.raw_lessons, ch.raw_recorded_lessons].filter(Boolean).join("\n\n---\n\n"), 40000)}
@@ -1025,7 +1261,10 @@ ${clip(ch.teacher_notes, 4000) || "(none)"}`;
 
   const applied = [];
   const fields: any = {};
-  if (allowBody && typeof changes.body === "string" && changes.body.trim()) { fields.body = changes.body; applied.push("body"); }
+  if (allowBody && typeof changes.body === "string" && changes.body.trim()) {
+    fields.body = serializeCourseDays({ ...courseDays, [courseDate]: changes.body }, courseDate);
+    applied.push("body");
+  }
   if (allowRaw && typeof changes.raw_lessons === "string" && changes.raw_lessons.trim()) { fields.raw_lessons = changes.raw_lessons; applied.push("raw_lessons"); }
   if (Object.keys(fields).length) await updateChapter(env, body.lesson_id, fields);
 
@@ -1056,6 +1295,7 @@ export async function LearningFunction(env, subpath, method, body) {
   if (!env.AI_CLIENT) throw new Error("AI_CLIENT service binding is not configured");
   if (env.subjects_data) await ensureChapterColumns(env.subjects_data).catch(() => {});
   const action = String(subpath || "").replace(/^\/+|\/+$/g, "") || "";
+  if (action === "synthesis" && !env.subjects_data) throw new Error("subjects_data D1 binding is not configured");
 
   switch (action) {
     case "course-plan": return await coursePlan(env, body);
@@ -1064,6 +1304,7 @@ export async function LearningFunction(env, subpath, method, body) {
     case "flashcards": return await flashcards(env, body);
     case "review-status": return await reviewStatus(env, body);
     case "review-log": return await reviewLog(env, body);
+    case "synthesis": return await synthesis(env, body);
     case "activities": return await activities(env, body);
     case "feedback": return await feedback(env, body);
     case "ask": return await ask(env, body);
