@@ -53,6 +53,8 @@ export async function aiRun(env, {
   });
   return {
     ok: !!data?.ok,
+    provider: data?.provider || null,
+    model: data?.model || null,
     response: data?.response,
     error: data?.error,
     raw: data?.raw,

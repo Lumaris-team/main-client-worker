@@ -1,10 +1,31 @@
 // Learning AI — course generation, flashcards, activities & feedback.
 // Backed by `subjects_data` (chapters + generation_jobs) and Workers AI.
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { aiRun } from "../ai_client.js";
 import {
   ensureChapterColumns, normalizeFlashcards, parseCourseDays, serializeCourseDays,
 } from "../database/subjects.js";
+
+// Per-request set of AI providers that actually served a call — surfaced to
+// the frontend as `ai_providers` so the UI can show which engine answered.
+const aiProviders = new AsyncLocalStorage<Set<string>>();
+
+// Provider label for a /run result: prefer the explicit provider field,
+// otherwise infer from the model id (works with older ai-client deploys).
+function providerLabel(res) {
+  if (res?.provider) return res.provider;
+  const m = String(res?.model || "").toLowerCase();
+  if (m.startsWith("@cf/")) return "Workers AI";
+  if (m.includes("gemini")) return "Gemini";
+  if (m) return "Groq";
+  return null;
+}
+
+function noteProvider(res) {
+  const name = providerLabel(res);
+  if (name) aiProviders.getStore()?.add(name);
+}
 
 const MODEL = "@cf/openai/gpt-oss-120b";
 const FALLBACK_MODEL = "@cf/openai/gpt-oss-20b";
@@ -21,6 +42,40 @@ const COMPONENTS = [
   "ErrorCorrection",
 ];
 
+// Display formats the frontends can render for AI-generated questions.
+// Interactive formats reuse the activity component renderers; the display-only
+// formats are presentation variants that still take a free-text answer.
+const DISPLAY_FORMATS = ["RichText", "BigText", "DataTable", "Image"];
+const INTERACTIVE_FORMATS = new Set(COMPONENTS);
+const QUESTION_FORMATS = [...DISPLAY_FORMATS, ...COMPONENTS];
+
+const QUESTION_FORMAT_SPEC = `Each question MUST declare "format" — the display format the frontend renders — plus "question" (the prompt, markdown allowed) and "details" (format-specific data, {} when unused):
+- RichText: rich markdown prompt (headings, lists, :::note/:::important/:::piege/:::exemple/:::formule/:::synthetise boxes, pipe tables, LaTeX \\(...\\)/\\[...\\]) — answer: plain string
+- BigText: very large prompt (formula, definition, quote to memorize); optional details {"kicker":"..."} — answer: plain string
+- DataTable: prompt built around a pipe table of data — answer: plain string
+- Image: question about a figure; details {"image":"url or description","caption":"..."} — answer: plain string
+- SingleChoice/MultipleChoice: details {"options":["..."]} — answer {"index":n} / {"indexes":[n,...]}
+- TrueFalse: details {"statement":"..."} — answer {"value":true|false}
+- ShortTextInput/LongTextInput: details {"placeholder":"..."} — answer {"text":"..."}
+- NumberInput: answer {"number":n} · MathInput: {"expression":"..."} · CodeInput: {"code":"..."}
+- FillBlanks: prompt contains ___ blanks — answer {"blanks":["..."]}
+- MatchingPairs (relier): details {"left":["..."],"right":["..."]} — answer {"pairs":[[leftIdx,rightIdx],...]}
+- OrderingExercise/DragSort: details {"items":["..."]} — answer {"order":[indices in correct order]}
+- CategorySort: details {"items":["..."],"categories":["..."]} — answer {"assignment":[categoryIndex per item]}
+- TableCompletion (tableau): details {"headers":["..."],"rows":[["...",null,...]]} — answer {"cells":[[row,col,value],...]}
+- TimelineBuilder: details {"events":[{"label":"...","date":"..."}]} — answer {"order":[eventIndexes]}
+- ErrorCorrection: details {"text":"..."} — answer {"text":"corrected text"}
+- ProofBuilder: details {"steps":["..."],"premises":["..."]} — answer {"order":[stepIndexes]}
+- ImageLabeling: details {"image":"...","labels":["..."]} — answer {"regions":["..."]}
+- HotspotSelection: details {"image":"...","points":[{"x":0-1,"y":0-1,"label":"..."}]} — answer {"selected":[pointIndexes]}
+- GraphPlotter: details {"xLabel":"...","yLabel":"..."} — answer {"points":[[x,y]]}
+- DiagramBuilder: details {"nodes":["..."]} — answer {"edges":[[from,to]]}
+- AudioRecorder: details {"prompt":"...","maxSeconds":60} — answer {"recorded":true}
+- AudioPlayer: details {"audio":"url","question":"..."} — answer {"text":"..."}
+- DrawingBoard: details {"prompt":"..."} — answer {"drawing":"..."}
+- Flashcard: details {"front":"...","back":"..."} — answer {"grade":"known|review"}
+For interactive formats "answer" is the expected answer OBJECT shown above; for display formats it is the expected answer as a plain string.`;
+
 // ---------- helpers ----------
 
 // Chapter Q&A is persisted as one conversation per chapter
@@ -36,6 +91,7 @@ async function ai(env, prompt, maxTokens = 4000, conv = null) {
   let res = await aiRun(env, { model: MODEL, prompt, maxTokens, ...(conv || {}) });
   if (!res?.ok) res = await aiRun(env, { model: FALLBACK_MODEL, prompt, maxTokens, ...(conv || {}) });
   if (!res?.ok) throw new Error(res?.error || "AI request failed");
+  noteProvider(res);
   return res.response || "";
 }
 
@@ -45,8 +101,10 @@ async function fastAI(env, prompt, maxTokens = 1500, conv = null) {
     // Fall back to the small OSS model if the fast one is unavailable
     const alt = await aiRun(env, { model: FALLBACK_MODEL, prompt, maxTokens, ...(conv || {}) });
     if (!alt?.ok) throw new Error(alt?.error || res?.error || "AI request failed");
+    noteProvider(alt);
     return alt.response || "";
   }
+  noteProvider(res);
   return res.response || "";
 }
 
@@ -222,9 +280,17 @@ ${prev ? `Previous section was: "${prev}" — continue coherently without repeat
 ABSOLUTE RULES:
 - Write in the same language as the source material.
 - DO NOT omit any detail present in the source excerpt: definitions, formulas, dates, names, examples, exceptions, remarks.
-- Use markdown: ## headings, lists, tables, LaTeX ($...$) for math, code blocks for code.
 - Be thorough and pedagogically structured (explanations, examples, analogies where useful).
-- Output ONLY the section content in markdown (start with a ## heading). No preamble.`;
+- Output ONLY the section content in markdown (start with a ## heading). No preamble.
+
+FORMAT CONTRACT (the frontend renders exactly this — follow it strictly):
+- Headings ## / ###, paragraphs, **bold**, *italic*, \`inline code\`, - bullet lists, 1. ordered lists, > blockquotes for remarks.
+- Pipe tables (| col | col | header + |---|---| separator) for comparisons, data tables, formula summaries — never fake tables with spaces.
+- Math: ALWAYS LaTeX — inline \\(...\\) and display \\[...\\] on its own line for EVERY formula or calculation. Never write formulas as plain text (no "E=mc2", no ASCII art). Show calculation steps as numbered lists and put the final result in a :::formule encadré.
+- Encadrés: wrap key content in :::type blocks on their own lines:
+  :::note ... ::: (key fact to retain) · :::important / :::attention (crucial warning) · :::piege (common mistake) · :::exemple (worked example) · :::methode (step-by-step method) · :::formule (key formula) · :::synthetise (section synthesis) · :::question (self-check question)
+  Use at least 2-3 encadrés per section where relevant — definitions to memorize, formulas, method steps, traps, examples.
+- Keep paragraphs short; prefer lists and encadrés over dense walls of text.`;
 
   const content = await ai(env, `${prompt}\n\n=== SOURCE EXCERPT ===\n${excerpt || source}`, 6000);
   if (!content.trim()) throw new Error("AI returned an empty section");
@@ -307,6 +373,99 @@ Rules:
 
   await updateChapter(env, body.lesson_id, { flashcards: JSON.stringify({ cards, generated_at: new Date().toISOString() }) });
   return { count: cards.length };
+}
+
+// Incremental flashcard sync: after a course edit, the AI returns ONLY the
+// cards to add / update / remove. Existing cards keep their SM-2 schedule
+// (ease, interval, due, reps, lapses) — the deck is never rebuilt.
+async function syncFlashcards(env, body) {
+  const ch = await getChapter(env, body?.lesson_id);
+  if (!ch) throw new Error("Chapter not found");
+  const previous = normalizeFlashcards(ch.flashcards, ch.lesson_id);
+  const existing = previous?.cards || [];
+  if (!existing.length) {
+    // Empty deck → nothing to preserve, build it from scratch.
+    return flashcards(env, { lesson_id: body.lesson_id });
+  }
+
+  const change = String(body?.change || "").trim() || "(course content updated)";
+  const source = truncate(chapterSource(ch), 30000);
+  const frontKey = (c) => String(c?.front || "").trim().toLowerCase();
+  const snapshot = existing.map((c) => ({
+    card_id: c.card_id, learn: c.learn, front: c.front, back: c.back,
+    hint: c.hint, kind: c.kind, difficulty: c.difficulty,
+  }));
+
+  const prompt = `You are maintaining a flashcard deck after its course was edited. Below is what changed in the course, the UPDATED course content, and the CURRENT flashcards (each has a card_id).
+
+CHANGE MADE TO THE COURSE:
+${change}
+
+STRICT RULES — surgical update, never rebuild the deck:
+- Return ONLY what must change: new cards in "add", corrected cards in "update", obsolete cards in "remove". Cards that stay valid must NOT appear anywhere in your answer.
+- "update" entries MUST reference an existing card_id and contain the FULL corrected content fields (front, back, hint, learn, ai_commentary, tags, difficulty, kind) — the system merges them and keeps the card's review schedule untouched.
+- "remove" entries are card_ids of cards whose fact was deleted or contradicted by the change.
+- "add" entries are brand-new cards for genuinely new facts worth memorizing — never duplicate an existing front.
+- If the change does not affect memorization at all, return empty arrays and explain why in "reason".
+- Cards are unordered: covering newly added course content simply means adding the new cards — there is no position to preserve.
+- JSON only, no markdown.
+
+Respond with STRICT JSON only:
+{"reason":"<one line>","add":[{"learn":"...","front":"...","back":"...","hint":"...","ai_commentary":"...","tags":["..."],"difficulty":"easy|medium|hard","kind":"qa|cloze|reverse|formula|concept"}],"update":[{"card_id":"...","front":"...","back":"...","hint":"...","learn":"...","ai_commentary":"...","tags":["..."],"difficulty":"easy|medium|hard","kind":"qa|cloze|reverse|formula|concept"}],"remove":["<card_id>"]}
+
+=== CURRENT FLASHCARDS (${existing.length}) ===
+${JSON.stringify(snapshot)}
+
+=== UPDATED COURSE ===
+${source}`;
+
+  const raw = await ai(env, prompt, 12000);
+  const parsed = extractJSON(raw);
+  const addList = Array.isArray(parsed?.add) ? parsed.add : [];
+  const updateList = Array.isArray(parsed?.update) ? parsed.update : [];
+  const removeIds = new Set((Array.isArray(parsed?.remove) ? parsed.remove : []).map(String));
+
+  let cards = existing.filter((c) =>
+    !removeIds.has(String(c.card_id)) && !removeIds.has(frontKey(c)));
+  const keptAfterRemove = cards.length;
+
+  const UPDATABLE = ["front", "back", "hint", "learn", "ai_commentary", "tags", "difficulty", "kind"];
+  let updated = 0;
+  for (const u of updateList) {
+    if (!u || typeof u !== "object") continue;
+    const idx = cards.findIndex((c) =>
+      String(c.card_id) === String(u.card_id || "") ||
+      (u.front && frontKey(c) === String(u.front).trim().toLowerCase()));
+    if (idx === -1) continue;
+    const merged = { ...cards[idx] };
+    for (const k of UPDATABLE) {
+      const v = u[k];
+      if (v === undefined || v === null) continue;
+      if (typeof v === "string" && !v.trim()) continue;
+      if (Array.isArray(v) && !v.length) continue;
+      merged[k] = v;
+    }
+    const fk = frontKey(merged);
+    if (fk && cards.some((c, j) => j !== idx && frontKey(c) === fk)) continue;
+    cards[idx] = merged;
+    updated++;
+  }
+
+  const seen = new Set(cards.map(frontKey).filter(Boolean));
+  const fresh = normalizedCards(addList, ch.lesson_id, courseDayFor(ch))
+    .filter((c) => {
+      const k = frontKey(c);
+      if (!k || seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
+  cards = [...cards, ...fresh];
+
+  const removed = existing.length - keptAfterRemove;
+  await updateChapter(env, body.lesson_id, {
+    flashcards: JSON.stringify({ ...(previous || {}), cards, synced_at: new Date().toISOString() }),
+  });
+  return { total: cards.length, added: fresh.length, updated, removed, reason: parsed?.reason || null };
 }
 
 // ---------- spaced repetition: SM-2 scheduling per card ----------
@@ -482,33 +641,67 @@ function courseOnlySource(chapter) {
     .trim();
 }
 
+// Normalize one AI-generated question/exercise carrying a display "format".
+// Interactive formats get an "activity" payload so frontends render the real
+// component and the feedback endpoint knows which component to judge.
+function normalizeFormattedQuestion(q, index, fallbackDifficulty = 3) {
+  const question = String(q?.question || "").trim();
+  if (!question) return null;
+  const rawFormat = String(q?.format || "").trim();
+  const format = QUESTION_FORMATS.includes(rawFormat) ? rawFormat : "RichText";
+  const interactive = INTERACTIVE_FORMATS.has(format);
+  const answer = interactive
+    ? q?.answer
+    : (q?.answer && typeof q.answer === "object" ? JSON.stringify(q.answer) : String(q?.answer ?? "").trim());
+  const answerIsEmpty = answer == null ||
+    (typeof answer === "string" && !answer.trim()) ||
+    (typeof answer === "object" && !Array.isArray(answer) && !Object.keys(answer).length);
+  if (answerIsEmpty) return null;
+  const details = q?.details && typeof q.details === "object" && !Array.isArray(q.details) ? q.details : null;
+  const item: Record<string, any> = {
+    id: `q${index + 1}`,
+    format,
+    question,
+    answer,
+    explanation: String(q?.explanation || "").trim(),
+    hint: String(q?.hint || "").trim(),
+    difficulty: Math.max(1, Math.min(5, Math.round(Number(q?.difficulty) || fallbackDifficulty))),
+    ...(details ? { details } : {}),
+  };
+  if (interactive) {
+    item.activity = {
+      id: item.id,
+      component: format,
+      title: question.split("\n")[0].slice(0, 90),
+      instruction: question,
+      payload: details || {},
+      answer,
+      explanation: item.explanation,
+    };
+  }
+  return item;
+}
+
 async function generateExerciseQuestions(env, chapter, count, difficulty) {
   const source = truncate(courseOnlySource(chapter), 30000);
   if (!source) throw new Error("Ajoute le contenu du cours avant de lancer des exercices");
   const prompt = `Tu es un professeur expert. À partir exclusivement du cours ci-dessous, crée ${count} exercices courts en français, progressifs et adaptés à une difficulté ${difficulty}/5.
-Chaque question doit être corrigible sans ambiguïté et couvrir une notion importante différente si possible.
+Choisis pour chaque exercice le "format" d'affichage le plus adapté à la notion testée — varie les formats (ne fais pas que du texte libre). Chaque question doit être corrigible sans ambiguïté et couvrir une notion importante différente si possible.
+
+${QUESTION_FORMAT_SPEC}
+
 Réponds uniquement en JSON strict :
-{"questions":[{"question":"...","answer":"réponse attendue complète","explanation":"correction expliquée brièvement","hint":"indice sans révéler la réponse","difficulty":1}]}
+{"questions":[{"format":"<format>","question":"...","details":{...données du format, {} si inutile...},"answer":<réponse attendue>,"explanation":"correction expliquée brièvement","hint":"indice sans révéler la réponse","difficulty":1}]}
 Utilise une difficulté entière de 1 à 5. N'invente aucune information absente du cours.
 
 ${source}`;
-  const parsed = extractJSON(await ai(env, prompt, 5000));
+  const parsed = extractJSON(await ai(env, prompt, 8000));
   if (!Array.isArray(parsed?.questions) || !parsed.questions.length) {
     throw new Error("L’IA n’a pas généré d’exercices valides");
   }
-  const questions = parsed.questions.slice(0, count).map((q, index) => {
-    const question = String(q?.question || "").trim();
-    const answer = String(q?.answer || "").trim();
-    if (!question || !answer) return null;
-    return {
-      id: `q${index + 1}`,
-      question,
-      answer,
-      explanation: String(q?.explanation || "").trim(),
-      hint: String(q?.hint || "").trim(),
-      difficulty: Math.max(1, Math.min(5, Math.round(Number(q?.difficulty) || difficulty))),
-    };
-  }).filter(Boolean);
+  const questions = parsed.questions.slice(0, count)
+    .map((q, index) => normalizeFormattedQuestion(q, index, difficulty))
+    .filter(Boolean);
   if (!questions.length) throw new Error("L’IA n’a pas généré d’exercices corrigibles");
   return questions;
 }
@@ -534,9 +727,10 @@ async function startLearningSession(env, body) {
 
   let questions = [];
   let difficulty = Math.max(1, Math.min(5, Math.round(Number(body?.difficulty) || 3)));
+  let exerciseCount = 0;
   if (activityType === "exercise") {
-    const count = Math.max(4, Math.min(12, Math.round(Number(body?.count) || 6)));
-    questions = await generateExerciseQuestions(env, chapter, count, difficulty);
+    exerciseCount = Math.max(4, Math.min(12, Math.round(Number(body?.count) || 6)));
+    questions = await generateExerciseQuestions(env, chapter, exerciseCount, difficulty);
   } else if (activityType === "test") {
     let tests: Record<string, any> = {};
     try {
@@ -588,6 +782,13 @@ async function startLearningSession(env, body) {
     ...(activityType === "test" ? {
       options: {
         notation: Math.max(1, Math.min(100, Number(body?.notation) || 20)),
+        max_minutes: body?.max_minutes ? Math.max(1, Math.min(600, Number(body.max_minutes) || 60)) : null,
+      },
+    } : {}),
+    ...(activityType === "exercise" ? {
+      options: {
+        count: exerciseCount,
+        difficulty,
         max_minutes: body?.max_minutes ? Math.max(1, Math.min(600, Number(body.max_minutes) || 60)) : null,
       },
     } : {}),
@@ -966,26 +1167,35 @@ async function synthesis(env, body) {
 
   if (mode === "exercises") {
     const prompt = `Tu es un tuteur scolaire. À partir exclusivement des cours ci-dessous, prépare une révision globale en français.
+Le "summary" est un texte markdown riche : titres, listes, encadrés :::note/:::important/:::piege/:::exemple/:::formule/:::synthetise, tableaux pipe et formules LaTeX \\(...\\)/\\[...\\] quand c'est pertinent.
+Pour chaque exercice, choisis le "format" d'affichage le plus adapté à la notion (variété encouragée) :
+
+${QUESTION_FORMAT_SPEC}
+
 Réponds uniquement en JSON strict :
-{"summary":"synthèse organisée des notions essentielles","exercises":[{"question":"question de rappel actif ou exercice court","answer":"réponse complète et vérifiable","hint":"indice facultatif","source_date":"AAAA-MM-JJ","source_lesson_id":1}]}
+{"summary":"synthèse organisée des notions essentielles","exercises":[{"format":"<format>","question":"...","details":{...},"answer":<réponse attendue>,"hint":"indice facultatif","explanation":"correction expliquée","source_date":"AAAA-MM-JJ","source_lesson_id":1}]}
 Règles :
 - Résume toutes les séances et garde les notions, définitions, méthodes, exceptions et formules importantes.
 - Crée 5 à 10 exercices rapides, variés et faisables sans support; couvre toutes les dates et matières présentes.
 - Les réponses doivent être exactes selon les sources; n'invente aucune information.
 - source_date et source_lesson_id doivent correspondre à une séance listée dans le contenu.
-- JSON seulement, sans markdown.`;
-    const parsed = extractJSON(await ai(env, `${prompt}\n\n=== COURS ===\n${source}`, 7000));
+- JSON seulement, sans markdown autour du JSON.`;
+    const parsed = extractJSON(await ai(env, `${prompt}\n\n=== COURS ===\n${source}`, 8000));
     const exercises = Array.isArray(parsed?.exercises) ? parsed.exercises : [];
     if (!String(parsed?.summary || "").trim() || !exercises.length) {
       throw new Error("L'IA n'a pas produit une synthèse et des exercices valides");
     }
-    const normalizedExercises = exercises.map((exercise) => ({
-      question: String(exercise?.question || ""),
-      answer: String(exercise?.answer || ""),
-      hint: String(exercise?.hint || ""),
-      source_date: validDayKey(exercise?.source_date) ? exercise.source_date : "",
-      source_lesson_id: Number(exercise?.source_lesson_id) || 0,
-    })).filter((exercise) => exercise.question && exercise.answer);
+    const normalizedExercises = exercises
+      .map((exercise, index) => {
+        const item = normalizeFormattedQuestion(exercise, index, 3);
+        if (!item) return null;
+        return {
+          ...item,
+          source_date: validDayKey(exercise?.source_date) ? exercise.source_date : "",
+          source_lesson_id: Number(exercise?.source_lesson_id) || 0,
+        };
+      })
+      .filter((exercise) => exercise.question && exercise.answer);
     if (!normalizedExercises.length) throw new Error("L'IA n'a pas produit d'exercices utilisables");
     return {
       method: "global_synthesis",
@@ -1036,10 +1246,10 @@ ${missingSessionList}
   const prompt = `Tu es un tuteur scolaire. Résume en français les séances ci-dessous sans ajouter de connaissances externes.
 Réponds uniquement en JSON strict avec cette forme : ${summaryAndCards}
 Règles :
-- Le résumé couvre toutes les séances, notions, définitions, méthodes, exceptions et formules importantes.
+- Le résumé couvre toutes les séances, notions, définitions, méthodes, exceptions et formules importantes. C'est un texte markdown riche : titres, listes, encadrés :::note/:::important/:::piege/:::exemple/:::formule/:::synthetise, tableaux pipe et formules LaTeX \\(...\\)/\\[...\\] quand c'est pertinent.
 - N'invente aucune information.
 ${cardRules}
-- JSON seulement, sans markdown.`;
+- JSON seulement, sans markdown autour du JSON.`;
   const parsed = extractJSON(await ai(env, `${prompt}\n\n=== COURS ===\n${source}`, missingEntries.length ? 8000 : 4000));
   if (!String(parsed?.summary || "").trim()) throw new Error("L'IA n'a pas produit de synthèse valide");
 
@@ -1112,7 +1322,8 @@ ${cardRules}
   };
 }
 
-const ACTIVITY_SPEC = `Each activity: {"id":"a1","component":"<one of: ${COMPONENTS.join(", ")}>","title":"...","instruction":"what the student must do","payload":{...component-specific data...},"answer":{...expected answer data...},"explanation":"why the answer is correct"}.
+const ACTIVITY_SPEC = `Each activity: {"id":"a1","component":"<display format — one of: ${COMPONENTS.join(", ")}>","title":"...","instruction":"what the student must do","payload":{...component-specific data...},"answer":{...expected answer data...},"explanation":"why the answer is correct"}.
+("component" is the display-format key the frontend renders; "format" is accepted as an alias.)
 Component payload shapes:
 - ShortTextInput/LongTextInput/NumberInput/MathInput/CodeInput: {"placeholder":"..."}; answer: {"text"|"number"|"expression"|"code": "..."}
 - SingleChoice/MultipleChoice/TrueFalse: {"options":["..."]} or {"statement":"..."}; answer: {"index"|"indexes"|"value": ...}
@@ -1156,6 +1367,12 @@ Rules:
   const parsed = extractJSON(raw);
   const list = Array.isArray(parsed?.activities) ? parsed.activities : null;
   if (!list?.length) throw new Error("AI did not return valid activities");
+  for (const a of list) {
+    if (a && typeof a === "object") {
+      if (!a.component && a.format) a.component = a.format;
+      a.format = a.component;
+    }
+  }
 
   const payload = { activities: list, generated_at: new Date().toISOString(), model: MODEL };
   await updateChapter(env, body.lesson_id, { tests: JSON.stringify(payload) });
@@ -1736,10 +1953,13 @@ You may ONLY modify these parts of the chapter:
 
 STRICT RULES:
 - Modify ONLY what the request requires. EVERYTHING else must remain strictly identical — same wording, same order, same formatting, same markdown.
+- If the request ADDS content: write the new content well-structured (clear headings, lists, markdown) and insert it at the most logical place in the course — interleaving it into the existing flow is allowed and encouraged when it reads better, but NEVER rewrite, reorder or "improve" the surrounding existing content unless it is factually wrong or directly contradicts the change.
+- If the request REMOVES or CORRECTS content: touch only the targeted parts; keep everything else identical.
 - For each editable text field: return the COMPLETE new version in full, or null if it does not need changes. NEVER return a diff, excerpt or "…".
 - For FLASHCARDS: set "update" to true ONLY if the change makes existing flashcards wrong/misleading or leaves important new facts uncovered; otherwise false. Always give a one-line reason.
 - If teacher_notes are provided below, respect the teacher's expectations (format, emphasis, level).
 - If the request is ambiguous, make the smallest reasonable change that fixes the reported problem.
+- Preserve the established format contract: markdown headings/lists/pipe tables, :::type encadrés, and LaTeX \\(...\\) / \\[...\\] for every formula — never downgrade math to plain text.
 - Answer in the same language as the course content (French unless the course is in another language).
 
 Respond with STRICT JSON only, no markdown:
@@ -1770,16 +1990,24 @@ ${clip(ch.teacher_notes, 4000) || "(none)"}`;
   if (allowRaw && typeof changes.raw_lessons === "string" && changes.raw_lessons.trim()) { fields.raw_lessons = changes.raw_lessons; applied.push("raw_lessons"); }
   if (Object.keys(fields).length) await updateChapter(env, body.lesson_id, fields);
 
-  // Flashcards: the model decided; regenerate from the UPDATED source when needed.
+  // Flashcards: any course change (add / remove / edit) triggers an
+  // INCREMENTAL sync — the AI only adds, updates or removes the cards
+  // impacted by the change; existing cards keep their review schedule.
   let flashcardsResult = "not_requested";
   if (allowFlash) {
+    const courseChanged = !!(fields.body || fields.raw_lessons);
     const wantsUpdate = changes.flashcards?.update === true || changes.flashcards?.update === "true";
-    if (wantsUpdate) {
+    if (courseChanged || wantsUpdate) {
       try {
-        const r = await flashcards(env, { lesson_id: body.lesson_id });
-        flashcardsResult = `regenerated (${r.count} cards)`;
+        const r: any = await syncFlashcards(env, {
+          lesson_id: body.lesson_id,
+          change: [instruction, parsed?.summary].filter(Boolean).join(" — "),
+        });
+        flashcardsResult = r.total !== undefined
+          ? `synced (+${r.added} added, ${r.updated} updated, ${r.removed} removed — ${r.total} total)`
+          : `regenerated (${r.count} cards)`;
       } catch (e) {
-        flashcardsResult = `regeneration failed: ${e.message}`;
+        flashcardsResult = `sync failed: ${e.message}`;
       }
     } else {
       flashcardsResult = `checked — still accurate (${changes.flashcards?.reason || "no impact"})`;
@@ -1799,37 +2027,46 @@ export async function LearningFunction(env, subpath, method, body) {
     "course-plan", "course-section", "flashcards", "synthesis", "activities",
     "feedback", "ask", "test-report", "ai-comment", "ai-fill", "learn",
     "learn-debrief", "edit-course", "clean-lesson", "session-finish",
+    "sync-flashcards",
   ].includes(action) || (action === "session-start" && body?.activity_type === "exercise");
   if (needsAI && !env.AI_CLIENT) throw new Error("AI_CLIENT service binding is not configured");
   if (env.subjects_data) await ensureChapterColumns(env.subjects_data).catch(() => {});
   if (action === "synthesis" && !env.subjects_data) throw new Error("subjects_data D1 binding is not configured");
 
-  switch (action) {
-    case "course-plan": return await coursePlan(env, body);
-    case "course-section": return await courseSection(env, body);
-    case "course-status": return await courseStatus(env, body);
-    case "flashcards": return await flashcards(env, body);
-    case "review-status": return await reviewStatus(env, body);
-    case "review-log": return await reviewLog(env, body);
-    case "sessions": return await chapterSessionHistory(env, body);
-    case "session-start": return await startLearningSession(env, body);
-    case "session-resume": return await resumeLearningSession(env, body);
-    case "session-answer": return await answerLearningSession(env, body);
-    case "session-checkpoint": return await checkpointLearningSession(env, body);
-    case "session-finish": return await finishLearningSession(env, body);
-    case "session-save": return await saveLearningSession(env, body);
-    case "session-discard": return await discardLearningSession(env, body);
-    case "synthesis": return await synthesis(env, body);
-    case "activities": return await activities(env, body);
-    case "feedback": return await feedback(env, body);
-    case "ask": return await ask(env, body);
-    case "test-report": return await testReport(env, body);
-    case "ai-comment": return await aiComment(env, body);
-    case "ai-fill": return await aiFillFields(env, body);
-    case "learn": return await learn(env, body);
-    case "learn-debrief": return await learnDebrief(env, body);
-    case "edit-course": return await editCourse(env, body);
-    case "clean-lesson": return await cleanLesson(env, body);
-    default: throw new Error(`Unknown learning action: ${action}`);
+  const providers = new Set<string>();
+  const result = await aiProviders.run(providers, async () => {
+    switch (action) {
+      case "course-plan": return await coursePlan(env, body);
+      case "course-section": return await courseSection(env, body);
+      case "course-status": return await courseStatus(env, body);
+      case "flashcards": return await flashcards(env, body);
+      case "sync-flashcards": return await syncFlashcards(env, body);
+      case "review-status": return await reviewStatus(env, body);
+      case "review-log": return await reviewLog(env, body);
+      case "sessions": return await chapterSessionHistory(env, body);
+      case "session-start": return await startLearningSession(env, body);
+      case "session-resume": return await resumeLearningSession(env, body);
+      case "session-answer": return await answerLearningSession(env, body);
+      case "session-checkpoint": return await checkpointLearningSession(env, body);
+      case "session-finish": return await finishLearningSession(env, body);
+      case "session-save": return await saveLearningSession(env, body);
+      case "session-discard": return await discardLearningSession(env, body);
+      case "synthesis": return await synthesis(env, body);
+      case "activities": return await activities(env, body);
+      case "feedback": return await feedback(env, body);
+      case "ask": return await ask(env, body);
+      case "test-report": return await testReport(env, body);
+      case "ai-comment": return await aiComment(env, body);
+      case "ai-fill": return await aiFillFields(env, body);
+      case "learn": return await learn(env, body);
+      case "learn-debrief": return await learnDebrief(env, body);
+      case "edit-course": return await editCourse(env, body);
+      case "clean-lesson": return await cleanLesson(env, body);
+      default: throw new Error(`Unknown learning action: ${action}`);
+    }
+  });
+  if (result && typeof result === "object" && !Array.isArray(result) && providers.size) {
+    (result as any).ai_providers = [...providers];
   }
+  return result;
 }
