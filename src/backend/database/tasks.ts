@@ -49,6 +49,9 @@ const columnCache = new Map();
 // Extra columns added lazily — ALTER TABLE is cheap and idempotent.
 const TASK_EXTRA_COLUMNS = [
   ["linked_action", "TEXT"],
+  // Optional learning-session method key (REVIEW_CATEGORIES) — lets a task
+  // launch a guided session directly and get auto-checked on session save.
+  ["learn_method", "TEXT"],
   ["attachements_id", "TEXT"],
   ["scope", "TEXT"],
   ["after_class", "INTEGER"],
