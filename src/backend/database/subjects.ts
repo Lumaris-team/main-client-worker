@@ -8,7 +8,7 @@
 //           methods, tests_date, comments, ai_comments
 
 const SUBJECT_DEFAULTS = { methods: "[]" };
-const CHAPTER_DEFAULTS = { is_method: 0, is_yearly: 0 };
+const CHAPTER_DEFAULTS = { is_method: 0, is_yearly: 0, lesson_scope: "chapter" };
 const COURSE_DAY = /^\d{4}-\d{2}-\d{2}$/;
 
 function validCourseDay(value) {
@@ -105,6 +105,7 @@ async function normalizeChapterLearningData(db, rows) {
 const SUBJECT_EXTRA_COLUMNS = [
   ["teacher_notes", "TEXT"],
   ["attachements_id", "TEXT"],
+  ["is_foreign_language", "INTEGER DEFAULT 0"],
 ];
 let subjectColumnsReady = false;
 
@@ -138,6 +139,7 @@ const CHAPTER_EXTRA_COLUMNS = [
   ["definitions", "TEXT"],
   ["key_concepts", "TEXT"],
   ["translations", "TEXT"],
+  ["lesson_scope", "TEXT DEFAULT 'chapter'"],
 ];
 let chapterColumnsReady = false;
 
