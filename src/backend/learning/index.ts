@@ -449,6 +449,16 @@ async function chapterLexicon(env, lessonId) {
     }
   } catch { /* keep default */ }
 
+  // Foreign-language subject → translations are mandatory, not optional.
+  let isForeignLanguage = false;
+  try {
+    const subj = await getSubject(env, ch.subject_id);
+    isForeignLanguage = !!(subj && (Number(subj.is_foreign_language) || subj.is_foreign_language === true));
+  } catch { /* best-effort */ }
+  const trRule = isForeignLanguage
+    ? `- translations : cette matière est une LANGUE ÉTRANGÈRE — extrais OBLIGATOIREMENT le vocabulaire du cours avec ses traductions (max 120 termes, langue = langue du cours). Ne renvoie JAMAIS {"items":[]} si le cours contient du vocabulaire.`
+    : `- translations : UNIQUEMENT si le cours porte sur une langue étrangère ou contient du vocabulaire à traduire — sinon renvoie {"items":[]} VIDE. Ne mets JAMAIS de traduction ni de contenu inutile : une section sans objet doit rester vide.`;
+
   const prompt = `Tu es un annotateur pédagogique. À partir du cours ci-dessous, extrais le lexique à mémoriser.
 
 Réponds UNIQUEMENT avec ce JSON strict :
@@ -459,7 +469,7 @@ Réponds UNIQUEMENT avec ce JSON strict :
 Règles :
 - definitions : chaque terme à mémoriser, formulation exacte du cours, max 40, triées par importance. "definition" en markup léger (markdown, \`code\`, LaTeX pour les formules).
 - key_concepts : les NOTIONS IMPORTANTES et le VOCABULAIRE du cours. Conserve les entrées existantes ci-dessous (ajoute sans dupliquer, juge par le sens) : ${JSON.stringify(existingKC).slice(0, 6000)}
-- translations : UNIQUEMENT si le cours porte sur une langue étrangère ou contient du vocabulaire à traduire — sinon renvoie {"items":[]} VIDE. Ne mets JAMAIS de traduction ni de contenu inutile : une section sans objet doit rester vide.
+${trRule}
 - JSON uniquement, rien d'autre.`;
 
   const parsed: any = extractJSON(await fastAI(env, `${prompt}\n\n=== COURS ===\n${courseText}`, 9000));
@@ -878,11 +888,20 @@ function normalizeFormattedQuestion(q, index, fallbackDifficulty = 3) {
   return item;
 }
 
-async function generateExerciseQuestions(env, chapter, count, difficulty) {
+async function generateExerciseQuestions(env, chapter, count, difficulty, focus = null) {
   const source = truncate(courseOnlySource(chapter), 30000);
   if (!source) throw new Error("Ajoute le contenu du cours avant de lancer des exercices");
+  // Optional linked chapter: exercises apply the lesson/method (e.g. a global
+  // "développement construit" lesson) to a specific chapter's content, with
+  // paragraph-writing tasks.
+  const focusBlock = focus?.course
+    ? `\n\n=== CHAPITRE CIBLÉ (appliquer la leçon/le cadre méthodologique sur ce chapitre) ===\nChapitre ciblé : ${focus.name || ""}\n${truncate(focus.course, 20000)}`
+    : "";
+  const focusRules = focus?.course
+    ? `\n- Au moins 2 exercices DOIVENT être des tâches de rédaction (format LongTextInput) demandant à l'élève de rédiger un paragraphe complet (ou une réponse structurée) appliquant la méthode/le cadre au chapitre ciblé — pas une simple définition. Le "answer" attendu décrit les éléments qu'un bon paragraphe doit contenir.`
+    : "";
   const prompt = `Tu es un professeur expert. À partir exclusivement du cours ci-dessous, crée ${count} exercices courts en français, progressifs et adaptés à une difficulté ${difficulty}/5.
-Choisis pour chaque exercice le "format" d'affichage le plus adapté à la notion testée — varie les formats (ne fais pas que du texte libre). Chaque question doit être corrigible sans ambiguïté et couvrir une notion importante différente si possible.
+Choisis pour chaque exercice le "format" d'affichage le plus adapté à la notion testée — varie les formats (ne fais pas que du texte libre). Chaque question doit être corrigible sans ambiguïté et couvrir une notion importante différente si possible.${focusRules}
 
 ${QUESTION_FORMAT_SPEC}
 
@@ -890,7 +909,7 @@ Réponds uniquement en JSON strict :
 {"questions":[{"format":"<format>","question":"...","details":{...données du format, {} si inutile...},"answer":<réponse attendue>,"explanation":"correction expliquée brièvement","hint":"indice sans révéler la réponse","difficulty":1}]}
 Utilise une difficulté entière de 1 à 5. N'invente aucune information absente du cours.
 
-${source}`;
+${source}${focusBlock}`;
   const parsed = extractJSON(await ai(env, prompt, 8000));
   if (!Array.isArray(parsed?.questions) || !parsed.questions.length) {
     throw new Error("L’IA n’a pas généré d’exercices valides");
@@ -929,12 +948,21 @@ async function startLearningSession(env, body) {
     return { requires_choice: true, session: sessionResponse(decodeSession(activeRow)) };
   }
 
+  // Optional linked chapter (focus_lesson_id): exercises apply this lesson —
+  // typically a global method lesson — to that chapter's content.
+  let focusChapter = null;
+  const focusId = Number(body?.focus_lesson_id) || 0;
+  if (activityType === "exercise" && focusId > 0 && focusId !== lessonId) {
+    const fc = await getChapter(env, focusId);
+    if (fc) focusChapter = { id: fc.lesson_id, name: fc.lesson_name, course: courseOnlySource(fc) };
+  }
+
   let questions = [];
   let difficulty = Math.max(1, Math.min(5, Math.round(Number(body?.difficulty) || 3)));
   let exerciseCount = 0;
   if (activityType === "exercise") {
     exerciseCount = Math.max(4, Math.min(12, Math.round(Number(body?.count) || 6)));
-    questions = await generateExerciseQuestions(env, chapter, exerciseCount, difficulty);
+    questions = await generateExerciseQuestions(env, chapter, exerciseCount, difficulty, focusChapter);
   } else if (activityType === "test") {
     let tests: Record<string, any> = {};
     try {
@@ -994,6 +1022,7 @@ async function startLearningSession(env, body) {
         count: exerciseCount,
         difficulty,
         max_minutes: body?.max_minutes ? Math.max(1, Math.min(600, Number(body.max_minutes) || 60)) : null,
+        ...(focusChapter ? { focus_lesson_id: focusChapter.id, focus_lesson_name: focusChapter.name } : {}),
       },
     } : {}),
   };
@@ -1632,8 +1661,23 @@ async function activities(env, body) {
   const source = truncate(chapterSource(ch), 35000);
   if (!source.trim()) throw new Error("No content for activities");
 
+  // Optional linked chapter: the activities apply this lesson (typically a
+  // global method lesson) to that chapter — paragraph-writing tasks included.
+  let focusChapter = null;
+  const focusId = Number(body?.focus_lesson_id) || 0;
+  if (focusId > 0 && focusId !== ch.lesson_id) {
+    const fc = await getChapter(env, focusId);
+    if (fc) focusChapter = { id: fc.lesson_id, name: fc.lesson_name, course: courseOnlySource(fc) };
+  }
+  const focusBlock = focusChapter?.course
+    ? `\n\n=== CHAPITRE CIBLÉ (appliquer la leçon/le cadre méthodologique sur ce chapitre) ===\nChapitre ciblé : ${focusChapter.name || ""}\n${truncate(focusChapter.course, 20000)}`
+    : "";
+  const focusRules = focusChapter?.course
+    ? `\n- Au moins 2 activités DOIVENT être des tâches de rédaction (component LongTextInput) demandant de rédiger un paragraphe complet appliquant la méthode/le cadre au chapitre ciblé — le "answer" décrit les éléments attendus d'un bon paragraphe.`
+    : "";
+
   const count = Math.min(Math.max(Number(body?.count) || 8, 4), 20);
-  const prompt = `You are an expert pedagogy engine. From the course material below, design ${count} learning activities that test understanding progressively (easy → hard), using VARIED component types chosen for each section's content.
+  const prompt = `You are an expert pedagogy engine. From the course material below, design ${count} learning activities that test understanding progressively (easy → hard), using VARIED component types chosen for each section's content.${focusRules}
 
 ${ACTIVITY_SPEC}
 
@@ -1645,7 +1689,7 @@ Rules:
 - Every activity must be answerable from the course content; answers must be exact and unambiguous.
 - JSON only.`;
 
-  const raw = await ai(env, `${prompt}\n\n=== COURSE ===\n${source}`, 8000);
+  const raw = await ai(env, `${prompt}\n\n=== COURSE ===\n${source}${focusBlock}`, 8000);
   const parsed = extractJSON(raw);
   const list = Array.isArray(parsed?.activities) ? parsed.activities : null;
   if (!list?.length) throw new Error("AI did not return valid activities");
@@ -1656,7 +1700,12 @@ Rules:
     }
   }
 
-  const payload = { activities: list, generated_at: new Date().toISOString(), model: MODEL };
+  const payload = {
+    activities: list,
+    generated_at: new Date().toISOString(),
+    model: MODEL,
+    ...(focusChapter ? { linked_lesson_id: focusChapter.id, linked_lesson_name: focusChapter.name } : {}),
+  };
   await updateChapter(env, body.lesson_id, { tests: JSON.stringify(payload) });
   return { count: list.length, components: [...new Set(list.map((a) => a.component))] };
 }
