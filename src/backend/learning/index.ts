@@ -6,6 +6,7 @@ import { aiRun } from "../ai_client.js";
 import {
   ensureChapterColumns, normalizeFlashcards, parseCourseDays, serializeCourseDays,
 } from "../database/subjects.js";
+import { aiRequestCtx, workspaceContext } from "./context.js";
 
 // Per-request set of AI providers that actually served a call — surfaced to
 // the frontend as `ai_providers` so the UI can show which engine answered.
@@ -87,7 +88,17 @@ function chapterConversation(ch) {
   };
 }
 
+// Prepend the workspace context block (AI Search chunks, or D1 descriptors
+// when search is unavailable) resolved once per request via the ALS store.
+async function withWorkspaceContext(env, prompt) {
+  const store = aiRequestCtx.getStore();
+  if (!store) return prompt;
+  const block = await workspaceContext(env, prompt, store).catch(() => "");
+  return block ? `${block}\n\n${prompt}` : prompt;
+}
+
 async function ai(env, prompt, maxTokens = 4000, conv = null) {
+  prompt = await withWorkspaceContext(env, prompt);
   let res = await aiRun(env, { model: MODEL, prompt, maxTokens, ...(conv || {}) });
   if (!res?.ok) res = await aiRun(env, { model: FALLBACK_MODEL, prompt, maxTokens, ...(conv || {}) });
   if (!res?.ok) throw new Error(res?.error || "AI request failed");
@@ -96,6 +107,7 @@ async function ai(env, prompt, maxTokens = 4000, conv = null) {
 }
 
 async function fastAI(env, prompt, maxTokens = 1500, conv = null) {
+  prompt = await withWorkspaceContext(env, prompt);
   const res = await aiRun(env, { model: FAST_MODEL, prompt, maxTokens, ...(conv || {}) });
   if (!res?.ok) {
     // Fall back to the small OSS model if the fast one is unavailable
@@ -224,8 +236,12 @@ async function coursePlan(env, body) {
   const source = truncate(chapterSource(ch), 45000);
   if (!source.trim()) throw new Error("No raw content to generate from — import a lesson first");
 
-  const prompt = `You are an expert curriculum designer. Below is the RAW source material for a school chapter (it may be messy OCR/notes — extract ALL information, miss nothing important).
+  // Optional "notions importantes" flagged by the user at build time.
+  const keyConcepts = (Array.isArray(body?.key_concepts) ? body.key_concepts : String(body?.key_concepts || "").split(/[\n;,]+/))
+    .map((s) => String(s || "").trim()).filter(Boolean).slice(0, 40);
 
+  const prompt = `You are an expert curriculum designer. Below is the RAW source material for a school chapter (it may be messy OCR/notes — extract ALL information, miss nothing important).
+${keyConcepts.length ? `\nThe teacher flagged these KEY CONCEPTS as especially important — every one MUST be explicitly covered by dedicated sections or key points:\n${keyConcepts.map((c) => `- ${c}`).join("\n")}\n` : ""}
 Produce a detailed course outline as STRICT JSON only (no markdown, no commentary):
 {"title": "<chapter title>", "sections": [{"title": "...", "goal": "what this section teaches", "key_points": ["...", "..."]}]}
 
@@ -241,7 +257,7 @@ Rules:
 
   // Reuse an unfinished course job if present, else create one.
   const existing = await latestCourseJob(env, body.lesson_id);
-  const payload = JSON.stringify({ outline: sections, done: sections.map(() => false), source_len: source.length });
+  const payload = JSON.stringify({ outline: sections, done: sections.map(() => false), source_len: source.length, key_concepts: keyConcepts });
   let jobId;
   if (existing && existing.status !== "done") {
     jobId = existing.job_id;
@@ -254,6 +270,31 @@ Rules:
     await env.subjects_data.prepare(
       "INSERT INTO generation_jobs (job_id, lesson_id, kind, status, payload, created_at, updated_at) VALUES (?, ?, 'course', 'planned', ?, ?, ?)"
     ).bind(jobId, Number(body.lesson_id), payload, new Date().toISOString(), new Date().toISOString()).run();
+  }
+
+  // Persist the user-flagged key concepts on the chapter (merged, deduped) so
+  // they survive job resumes and feed the lexicon panel.
+  if (keyConcepts.length) {
+    try {
+      let parsed = { notions: [], vocabulary: [] };
+      try {
+        const p = JSON.parse(ch.key_concepts || "{}");
+        if (p && typeof p === "object") {
+          parsed = {
+            notions: Array.isArray(p.notions) ? p.notions : [],
+            vocabulary: Array.isArray(p.vocabulary) ? p.vocabulary : [],
+          };
+        }
+      } catch { /* keep default */ }
+      const have = new Set(parsed.notions.map((n) => String(n?.term || "").toLowerCase()).filter(Boolean));
+      for (const c of keyConcepts) {
+        if (!have.has(c.toLowerCase())) {
+          parsed.notions.push({ term: c, note: "Notion importante signalée par l'utilisateur" });
+          have.add(c.toLowerCase());
+        }
+      }
+      await updateChapter(env, body.lesson_id, { key_concepts: JSON.stringify(parsed) });
+    } catch { /* key concepts are best-effort */ }
   }
   return { job_id: jobId, outline: sections };
 }
@@ -271,20 +312,22 @@ async function courseSection(env, body) {
   const source = chapterSource(ch);
   const excerpt = truncate(sliceForSection(source, i, sections.length), 30000);
   const prev = i > 0 ? sections[i - 1].title : "";
+  const keyConcepts = Array.isArray(payload.key_concepts) ? payload.key_concepts : [];
 
   const prompt = `You are writing a complete, exhaustive school course in markdown. This is section ${i + 1}/${sections.length}: "${sections[i].title}".
 Goal: ${sections[i].goal || "cover the topic thoroughly"}.
 Key points to cover: ${(sections[i].key_points || []).join("; ") || "all relevant content"}.
+${keyConcepts.length ? `Priority concepts the teacher flagged — each must be explicitly taught in this course: ${keyConcepts.join("; ")}.` : ""}
 ${prev ? `Previous section was: "${prev}" — continue coherently without repeating it.` : "This is the opening section — include a short intro and learning objectives."}
 
 ABSOLUTE RULES:
 - Write in the same language as the source material.
-- DO NOT omit any detail present in the source excerpt: definitions, formulas, dates, names, examples, exceptions, remarks.
+- PRESERVE THE SOURCE WORDING: reuse the course's own terms, phrases and sentences wherever possible instead of paraphrasing or rewording. NEVER remove, summarize away or skip any detail present in the source excerpt: definitions, formulas, dates, names, examples, exceptions, remarks.
 - Be thorough and pedagogically structured (explanations, examples, analogies where useful).
 - Output ONLY the section content in markdown (start with a ## heading). No preamble.
 
 FORMAT CONTRACT (the frontend renders exactly this — follow it strictly):
-- Headings ## / ###, paragraphs, **bold**, *italic*, \`inline code\`, - bullet lists, 1. ordered lists, > blockquotes for remarks.
+- Headings ## / ###, paragraphs, **bold**, *italic*, \`inline code\`, - bullet lists (nest with 2-space indentation), 1. ordered lists, > blockquotes for remarks, --- alone on a line for a thematic break, - [ ] / - [x] for checklists.
 - Pipe tables (| col | col | header + |---|---| separator) for comparisons, data tables, formula summaries — never fake tables with spaces.
 - Math: ALWAYS LaTeX — inline \\(...\\) and display \\[...\\] on its own line for EVERY formula or calculation. Never write formulas as plain text (no "E=mc2", no ASCII art). Show calculation steps as numbered lists and put the final result in a :::formule encadré.
 - Encadrés: wrap key content in :::type blocks on their own lines:
@@ -310,13 +353,164 @@ FORMAT CONTRACT (the frontend renders exactly this — follow it strictly):
     status: allDone ? "done" : "running",
     payload: JSON.stringify(payload),
   });
+  if (allDone) {
+    // Course complete → also build the mind map + animated diagram visuals + definitions.
+    try { await chapterVisuals(env, job.lesson_id); } catch {}
+    try { await chapterLexicon(env, job.lesson_id); } catch {}
+  }
   return { section: i, done: true, progress: progressOf(payload), status: allDone ? "done" : "running" };
+}
+
+// ---------- chapter visuals: mind_card (JSON mind map) + diagram (animated schema) ----------
+// Both are stored as JSON TEXT on chapters.mind_card / chapters.diagram — never images.
+// Inner text uses the exact course markup contract (markdown + ::: encadrés + LaTeX).
+
+const VISUALS_SPEC = `VISUAL OUTPUT CONTRACT — produce TWO JSON objects:
+
+1) "mind_card": a nested mind-map. Node shape:
+{"type":"root|frame|node|leaf|group","title":"short label","color":"#rrggbb or palette key (cyan|violet|blue|green|orange|pink|gray)","fill":"solid|soft|none","border":"solid|dashed|dotted|none","text":"<course markup: markdown, lists, :::note/:::important/:::exemple/:::formule encadrés, LaTeX>","children":[<same node shape — nest as deep as the content needs>],"links":[{"from":<child index>,"to":<child index>,"label":"optional","arrow":"forward|back|both|none","curve":true|false}]}
+- Exactly ONE node has type "root" (the chapter title). "frame" = big rounded container, "node" = idea box, "leaf" = small detail pill, "group" = thematic cluster.
+- "links" connect CHILDREN of the same node by their index in "children" (0-based). Use them for cross-relations the tree cannot express.
+- "text" uses the SAME markup as the course body — the frontend renders it with the course renderer. Keep each node's text short (a definition, a formula, a step).
+
+2) "diagram": an animated schema/figure. Shape:
+{"width":1000,"height":640,"nodes":[{"id":"a1","kind":"box|circle|diamond|pill|icon","x":0.08,"y":0.15,"w":0.2,"h":0.13,"title":"...","text":"<course markup>","color":"#rrggbb or palette key","fill":"solid|soft|none","border":"solid|dashed|dotted|none","tag":"A","icon":"book|bolt|target|clock|users|warning|check|star|brain|link|none"}],"edges":[{"from":"a1","to":"a2","label":"...","arrow":"forward|back|both|none","style":"straight|curve|orthogonal","animated":true,"duration":1.4,"color":"#rrggbb or palette key"}],"labels":[{"id":"l1","x":0.5,"y":0.08,"text":"...","tag":"B","style":"chip|banner"}]}
+- x/y/w/h are NORMALIZED 0..1 fractions of the canvas — the renderer scales responsively. Nodes must not overlap; leave margins.
+- "tag" assigns a short letter/id (A, B, C…) to nodes or floating labels so exercises/quizzes can reference them ("place label A on…", "which tag marks…"). Tag the elements a student would be asked about.
+- "edges" animate on render (draw-on + flowing dash). Use "animated":true on the main flow arrows.
+- Pick the diagram TYPE that fits the content: process flow, cycle, hierarchy, comparison, timeline, cause→effect, anatomy/labeling. A labeling/anatomy diagram MUST use tags on the parts and matching tags on the labels list.
+- Only include a diagram when the course genuinely benefits from a visual (processes, cycles, structures, comparisons, labeled parts). Otherwise return "diagram": null.`;
+
+async function chapterVisuals(env, lessonId) {
+  const ch = await getChapter(env, lessonId);
+  if (!ch) throw new Error("Chapter not found");
+  const days = parseCourseDays(ch.body, ch.session_date);
+  const course = Object.values(days).filter(Boolean).join("\n\n").slice(0, 32000);
+  const source = truncate(chapterSource(ch), 16000);
+  if (!course.trim() && !source.trim()) throw new Error("No course content to visualize");
+
+  const prompt = `You are a visual-learning designer. Below is a school chapter's generated course (and its raw source). Build TWO complementary visuals that help the student MEMORIZE the content.
+
+${VISUALS_SPEC}
+
+Rules:
+- Cover the WHOLE chapter, not just one section — the mind map mirrors the course structure; the diagram captures the single most useful visual relationship.
+- Text inside nodes uses the course markup contract (encadrés :::, LaTeX for formulas).
+- Everything in French (or the course's language).
+- Respond with STRICT JSON only: {"mind_card":{...},"diagram":{...}|null}
+
+=== COURSE ===
+${course || "(not generated yet)"}
+
+=== RAW SOURCE ===
+${source || "(none)"}`;
+
+  const raw = await ai(env, prompt, 16000);
+  const parsed = extractJSON(raw);
+  const fields: any = {};
+  if (parsed?.mind_card && typeof parsed.mind_card === "object") {
+    fields.mind_card = JSON.stringify(parsed.mind_card);
+  }
+  if (parsed?.diagram && typeof parsed.diagram === "object") {
+    fields.diagram = JSON.stringify(parsed.diagram);
+  }
+  if (!Object.keys(fields).length) throw new Error("AI did not return visuals");
+  await updateChapter(env, lessonId, fields);
+  return { updated: Object.keys(fields) };
 }
 
 function progressOf(payload) {
   const done = (payload.done || []).filter(Boolean).length;
   const total = (payload.done || []).length;
   return { done, total };
+}
+
+// Extract the chapter lexicon from the built course — definitions, key
+// concepts/vocabulary and translations — stored as JSON on
+// chapters.definitions / chapters.key_concepts / chapters.translations.
+// Empty results leave the column untouched (frontend hides empty sections).
+async function chapterLexicon(env, lessonId) {
+  const ch = await getChapter(env, lessonId);
+  if (!ch?.body?.trim()) return { skipped: true };
+  const days = parseCourseDays(ch.body, ch.session_date);
+  const courseText = Object.entries(days)
+    .map(([d, c]) => `=== ${d} ===\n${c}`).join("\n").slice(0, 30000);
+  if (!courseText.trim()) return { skipped: true };
+
+  // Existing key concepts (user-flagged entries must be preserved).
+  let existingKC = { notions: [], vocabulary: [] };
+  try {
+    const p = JSON.parse(ch.key_concepts || "{}");
+    if (p && typeof p === "object") {
+      existingKC = {
+        notions: Array.isArray(p.notions) ? p.notions : [],
+        vocabulary: Array.isArray(p.vocabulary) ? p.vocabulary : [],
+      };
+    }
+  } catch { /* keep default */ }
+
+  const prompt = `Tu es un annotateur pédagogique. À partir du cours ci-dessous, extrais le lexique à mémoriser.
+
+Réponds UNIQUEMENT avec ce JSON strict :
+{"definitions":[{"term":"le terme","definition":"définition concise","example":"exemple court optionnel","kind":"definition|vocabulaire|notion|formule"}],
+ "key_concepts":{"notions":[{"term":"notion importante","note":"pourquoi elle compte, court"}],"vocabulary":[{"term":"mot ou expression","definition":"sens dans ce cours"}]},
+ "translations":{"language":"langue concernée ou null","items":[{"term":"terme","translation":"traduction"}]}}
+
+Règles :
+- definitions : chaque terme à mémoriser, formulation exacte du cours, max 40, triées par importance. "definition" en markup léger (markdown, \`code\`, LaTeX pour les formules).
+- key_concepts : les NOTIONS IMPORTANTES et le VOCABULAIRE du cours. Conserve les entrées existantes ci-dessous (ajoute sans dupliquer, juge par le sens) : ${JSON.stringify(existingKC).slice(0, 6000)}
+- translations : UNIQUEMENT si le cours porte sur une langue étrangère ou contient du vocabulaire à traduire — sinon renvoie {"items":[]} VIDE. Ne mets JAMAIS de traduction ni de contenu inutile : une section sans objet doit rester vide.
+- JSON uniquement, rien d'autre.`;
+
+  const parsed: any = extractJSON(await fastAI(env, `${prompt}\n\n=== COURS ===\n${courseText}`, 9000));
+  if (!parsed || typeof parsed !== "object") return { error: "AI returned no lexicon" };
+  const fields: Record<string, string> = {};
+  const now = new Date().toISOString();
+
+  const defs = (Array.isArray(parsed?.definitions) ? parsed.definitions : [])
+    .filter((d) => d && String(d.term || "").trim())
+    .slice(0, 60)
+    .map((d) => ({
+      term: String(d.term).slice(0, 200),
+      definition: String(d.definition || "").slice(0, 1200),
+      example: String(d.example || "").slice(0, 500) || undefined,
+      kind: ["definition", "vocabulaire", "notion", "formule"].includes(d.kind) ? d.kind : "definition",
+    }));
+  if (defs.length) fields.definitions = JSON.stringify({ definitions: defs, generated_at: now });
+
+  // key_concepts : merge AI output with preserved user entries, dedupe by term.
+  const kc = parsed?.key_concepts && typeof parsed.key_concepts === "object" ? parsed.key_concepts : {};
+  const mergeList = (aiList, existingList) => {
+    const seen = new Set();
+    const out = [];
+    for (const item of [...(Array.isArray(existingList) ? existingList : []), ...(Array.isArray(aiList) ? aiList : [])]) {
+      const term = String(item?.term || "").trim().slice(0, 200);
+      if (!term) continue;
+      const key = term.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ term, ...(item?.note ? { note: String(item.note).slice(0, 300) } : {}), ...(item?.definition ? { definition: String(item.definition).slice(0, 800) } : {}) });
+    }
+    return out.slice(0, 80);
+  };
+  const notions = mergeList(kc.notions, existingKC.notions);
+  const vocabulary = mergeList(kc.vocabulary, existingKC.vocabulary);
+  if (notions.length || vocabulary.length) {
+    fields.key_concepts = JSON.stringify({ notions, vocabulary, generated_at: now });
+  }
+
+  // translations : only when the course actually needs them — else clear stale data.
+  const tr = parsed?.translations && typeof parsed.translations === "object" ? parsed.translations : {};
+  const trItems = (Array.isArray(tr.items) ? tr.items : [])
+    .map((t) => ({ term: String(t?.term || "").trim().slice(0, 200), translation: String(t?.translation || "").trim().slice(0, 300) }))
+    .filter((t) => t.term && t.translation)
+    .slice(0, 120);
+  fields.translations = trItems.length
+    ? JSON.stringify({ language: tr.language ? String(tr.language).slice(0, 60) : null, items: trItems, generated_at: now })
+    : "";
+
+  await updateChapter(env, lessonId, fields);
+  return { definitions: defs.length, notions: notions.length, vocabulary: vocabulary.length, translations: trItems.length };
 }
 
 async function courseStatus(env, body) {
@@ -368,10 +562,12 @@ Rules:
     });
     const merged = [...existing, ...fresh];
     await updateChapter(env, body.lesson_id, { flashcards: JSON.stringify({ ...(previous || {}), cards: merged, generated_at: new Date().toISOString() }) });
+    try { await chapterVisuals(env, body.lesson_id); } catch {}
     return { count: merged.length, added: fresh.length };
   }
 
   await updateChapter(env, body.lesson_id, { flashcards: JSON.stringify({ cards, generated_at: new Date().toISOString() }) });
+  try { await chapterVisuals(env, body.lesson_id); } catch {}
   return { count: cards.length };
 }
 
@@ -723,7 +919,15 @@ async function startLearningSession(env, body) {
        AND status IN ('active', 'awaiting_save')
      ORDER BY updated_at DESC LIMIT 1`
   ).bind(lessonId, activityType, method).first();
-  if (activeRow) return { requires_choice: true, session: sessionResponse(decodeSession(activeRow)) };
+  if (activeRow) {
+    const taskId = Number(body?.task_id) || null;
+    if (taskId && !activeRow.linked_tasks_id) {
+      await db.prepare("UPDATE learning_sessions SET linked_tasks_id = ?, updated_at = ? WHERE id = ?")
+        .bind(taskId, new Date().toISOString(), activeRow.id).run();
+      activeRow.linked_tasks_id = taskId;
+    }
+    return { requires_choice: true, session: sessionResponse(decodeSession(activeRow)) };
+  }
 
   let questions = [];
   let difficulty = Math.max(1, Math.min(5, Math.round(Number(body?.difficulty) || 3)));
@@ -806,13 +1010,14 @@ async function startLearningSession(env, body) {
     `INSERT INTO learning_sessions
       (id, subject_id, subject_name, chapter_id, chapter_name, activity_type, method,
        status, difficulty, question_count, content_json, progress_json, answers_json,
-       metrics_json, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, '[]', ?, ?, ?)`
+       metrics_json, created_at, updated_at, linked_tasks_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, '[]', ?, ?, ?, ?)`
   ).bind(
     id, Number(chapter.subject_id) || null, subject?.subject_name || null,
     lessonId, chapter.lesson_name || "Chapitre", activityType, method, difficulty,
     questions.length, JSON.stringify(content), JSON.stringify(progress),
     JSON.stringify(metrics), now, now,
+    Number(body?.task_id) || null,
   ).run();
   const session = await getLearningSession(env, id);
   return { requires_choice: false, session: sessionResponse(session) };
@@ -1096,7 +1301,84 @@ async function saveLearningSession(env, body) {
   await learningDB(env).prepare(
     "UPDATE learning_sessions SET status = 'saved', saved_at = ?, updated_at = ? WHERE id = ? AND status = 'awaiting_save'"
   ).bind(now, now, session.id).run();
-  return sessionResponse(await getLearningSession(env, session.id));
+
+  // A session launched from a task marks that task done — same write path,
+  // in the timetable D1, so the checkbox is atomic with the save.
+  let linkedTask = null;
+  const linkedTaskId = Number(session.linked_tasks_id) || 0;
+  if (linkedTaskId > 0 && env.timetable) {
+    try {
+      const task = await env.timetable.prepare("SELECT task_id, title, is_done FROM tasks WHERE task_id = ?")
+        .bind(linkedTaskId).first();
+      if (task) {
+        if (!task.is_done) {
+          await env.timetable.prepare("UPDATE tasks SET is_done = 1 WHERE task_id = ?").bind(linkedTaskId).run();
+        }
+        linkedTask = { task_id: task.task_id, title: task.title || "", checked: true };
+      }
+    } catch { /* timetable binding/table unavailable — session still saves */ }
+  }
+
+  // Feed the chapter's error log with this session's mistakes — AI merges
+  // without duplicating. Best-effort: never blocks the save.
+  try { await recordSessionErrors(env, session); } catch { /* error log is optional */ }
+
+  const saved = sessionResponse(await getLearningSession(env, session.id));
+  if (linkedTask) saved.linked_task = linkedTask;
+  return saved;
+}
+
+// Merge a saved session's mistakes into chapters.error_log (JSON). The AI
+// deduplicates by meaning and enriches entries — date, degree, recurrence.
+async function recordSessionErrors(env, session) {
+  const lessonId = Number(session.chapter_id);
+  if (!lessonId || !env.AI_CLIENT) return;
+  const wrong = (session.answers || []).filter((a) =>
+    a.correct === false || (a.quality != null && Number(a.quality) <= 2) ||
+    (a.correct !== true && a.score != null && Number(a.score) < 60));
+  if (!wrong.length) return;
+
+  const ch = await getChapter(env, lessonId);
+  if (!ch) return;
+  let existing = { errors: [] };
+  try { const p = JSON.parse(ch.error_log || "{}"); if (Array.isArray(p?.errors)) existing = p; } catch { /* keep default */ }
+
+  const today = new Date().toISOString().slice(0, 10);
+  const degreeOf = (a) => {
+    const s = a.quality != null ? (a.quality === 2 ? 20 : a.quality === 3 ? 60 : a.quality === 4 ? 85 : 100)
+      : Math.max(0, Math.min(100, Number(a.score) || 0));
+    return s < 40 ? "forte" : s < 70 ? "moyenne" : "legere";
+  };
+  const mistakes = wrong.slice(0, 30).map((a) => ({
+    question: String(a.question || "").slice(0, 500),
+    given: a.answer == null ? null : (typeof a.answer === "string" ? a.answer.slice(0, 500) : JSON.stringify(a.answer).slice(0, 500)),
+    expected: a.expected == null ? null : (typeof a.expected === "string" ? a.expected.slice(0, 500) : JSON.stringify(a.expected).slice(0, 500)),
+    feedback: String(a.feedback || "").slice(0, 300),
+    degree: degreeOf(a),
+    difficulty: a.difficulty || session.difficulty || null,
+    source: session.activity_type || "session",
+    method: session.method || null,
+    session_id: session.id,
+    date: today,
+  }));
+
+  const prompt = `Tu tiens le journal des erreurs d'un élève sur un chapitre.
+Chapitre : ${ch.lesson_name || ""}
+
+JOURNAL ACTUEL (JSON) :
+${JSON.stringify(existing).slice(0, 12000)}
+
+NOUVELLES ERREURS de la séance qui vient d'être enregistrée (JSON) :
+${JSON.stringify(mistakes)}
+
+Fusionne : conserve les entrées existantes (incrémente "count" et mets à jour "last_seen" quand c'est la même erreur — juge par le sens, pas par la formulation exacte), ajoute les erreurs vraiment nouvelles, ne supprime rien sauf si clairement obsolète. Garde au plus 80 entrées en priorisant les plus récentes et sévères. Chaque entrée : {"id","date"(1ʳᵉ vue),"last_seen","notion","question","given","expected","degree":"forte|moyenne|legere","count","source"}.
+Réponds UNIQUEMENT avec le JSON {"errors":[...]} — rien d'autre.`;
+
+  const text = await fastAI(env, prompt, 6000);
+  const merged = extractJSON(text);
+  const errors = Array.isArray(merged?.errors) ? merged.errors.slice(0, 80) : null;
+  if (!errors?.length) return;
+  await updateChapter(env, lessonId, { error_log: JSON.stringify({ errors, updated_at: new Date().toISOString() }) });
 }
 
 async function discardLearningSession(env, body) {
@@ -2014,6 +2296,12 @@ ${clip(ch.teacher_notes, 4000) || "(none)"}`;
     }
   }
 
+  // Course content changed → rebuild mind map + diagram visuals + definitions.
+  if (fields.body) {
+    try { await chapterVisuals(env, body.lesson_id); } catch {}
+    try { await chapterLexicon(env, body.lesson_id); } catch {}
+  }
+
   return {
     applied,
     flashcards: flashcardsResult,
@@ -2027,14 +2315,16 @@ export async function LearningFunction(env, subpath, method, body) {
     "course-plan", "course-section", "flashcards", "synthesis", "activities",
     "feedback", "ask", "test-report", "ai-comment", "ai-fill", "learn",
     "learn-debrief", "edit-course", "clean-lesson", "session-finish",
-    "sync-flashcards",
+    "sync-flashcards", "chapter-visuals", "chapter-definitions",
   ].includes(action) || (action === "session-start" && body?.activity_type === "exercise");
   if (needsAI && !env.AI_CLIENT) throw new Error("AI_CLIENT service binding is not configured");
   if (env.subjects_data) await ensureChapterColumns(env.subjects_data).catch(() => {});
   if (action === "synthesis" && !env.subjects_data) throw new Error("subjects_data D1 binding is not configured");
 
   const providers = new Set<string>();
-  const result = await aiProviders.run(providers, async () => {
+  const result = await aiProviders.run(providers, () => aiRequestCtx.run(
+    { action, body: body || {}, ctxPromise: null },
+    async () => {
     switch (action) {
       case "course-plan": return await coursePlan(env, body);
       case "course-section": return await courseSection(env, body);
@@ -2061,10 +2351,13 @@ export async function LearningFunction(env, subpath, method, body) {
       case "learn": return await learn(env, body);
       case "learn-debrief": return await learnDebrief(env, body);
       case "edit-course": return await editCourse(env, body);
+      case "chapter-visuals": return await chapterVisuals(env, body?.lesson_id);
+      case "chapter-definitions": return await chapterLexicon(env, body?.lesson_id);
       case "clean-lesson": return await cleanLesson(env, body);
       default: throw new Error(`Unknown learning action: ${action}`);
     }
-  });
+    }
+  ));
   if (result && typeof result === "object" && !Array.isArray(result) && providers.size) {
     (result as any).ai_providers = [...providers];
   }

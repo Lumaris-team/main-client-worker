@@ -15,6 +15,7 @@ import { megaFilesProxy } from "./backend/mega_client.js";
 import { StorageFunction, registerFile, removeFileByPath, renameFileRow } from "./backend/storage/index.js";
 import { TasksFunction } from "./backend/database/tasks.js";
 import { EdMarksFunction } from "./backend/database/ed_marks.js";
+import { storeEdImport, storeEdTimetable, getEdSnapshot } from "./backend/database/ed_imports.js";
 import { DevicesFunction } from "./backend/database/devices.js";
 import { SubjectsFunction } from "./backend/database/subjects.js";
 import { DumpFunction } from "./backend/database/dump.js";
@@ -191,6 +192,20 @@ export default {
         // must NOT be proxied to ed-client-worker which has no such binding.
         if (url.pathname === "/api/ed/marks" || url.pathname === "/api/ed/marks/") {
           resp = await EdMarksFunction(env, method, body);
+        } else if (url.pathname === "/api/ed/session/full" && method === "POST") {
+          // Browser-driven ED import: forward to ed-client-worker (session
+          // storage + formatted data) AND keep the raw payloads in
+          // school_data.ed_imports as a trace.
+          if (!env.ED_CLIENT) throw new Error("ED_CLIENT service binding is not configured");
+          const edRes = await env.ED_CLIENT.fetch(new Request("https://ed.internal/session/full", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(body ?? {}),
+          }));
+          const edData = await edRes.json().catch(() => ({}));
+          try { await storeEdImport(env, body); } catch (e) { console.error("ed_imports trace failed:", e?.message); }
+          try { await storeEdTimetable(env, edData?.data?.timetable?.timetable?.json ?? edData?.data?.timetable); } catch { /* best-effort */ }
+          resp = edData;
         } else if (url.pathname.startsWith("/api/ed/")) {
           if (!env.ED_CLIENT) throw new Error("ED_CLIENT service binding is not configured");
           const sub = url.pathname.slice("/api/ed/".length);
@@ -206,13 +221,24 @@ export default {
           }));
           const edData = await edRes.json().catch(() => ({}));
           // Session-cold responses carry a structured marker the client needs
-          // (native ED login flow) — pass them through instead of throwing.
+          // (native ED login flow) — pass them through instead of throwing,
+          // and attach the last-known D1 snapshot so the UI keeps rendering
+          // stale data while nudging the user to reconnect.
           if (!edRes.ok && edData?.ed_session_cold) {
             resp = edData;
+            try {
+              const cached = await getEdSnapshot(env);
+              if (cached) resp = { ...edData, cached };
+            } catch { /* snapshot is best-effort */ }
           } else if (!edRes.ok) {
             throw new Error(edData?.error || `ED worker error (${edRes.status})`);
           } else {
             resp = edData;
+            // Keep the processed timetable warm in D1 so a later cold
+            // session can still render the planning from the snapshot.
+            if (sub === "timetable" && edData?.semaineA) {
+              try { await storeEdTimetable(env, edData); } catch { /* best-effort */ }
+            }
           }
         } else if (url.pathname.startsWith("/api/files/")) {
           // Files live in mega-client-worker via the MEGA_CLIENT binding;

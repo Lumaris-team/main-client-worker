@@ -65,3 +65,13 @@ export async function aiRun(env, {
 export async function aiLimits(env) {
   return await aiFetch(env, "limits", { method: "GET" });
 }
+
+// AI Search retrieval over the D1-backed instances (lumaris-subjects,
+// lumaris-learning, lumaris-timetable, lumaris-school). Returns
+// { ok, chunks } — ok:false means "unavailable", callers fall back.
+export async function aiSearch(env, { instance, query, filters, topK, threshold }: any = {}) {
+  return await aiFetch(env, "search", {
+    method: "POST",
+    body: { instance, query, filters, topK, threshold },
+  });
+}

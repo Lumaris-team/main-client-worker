@@ -132,6 +132,12 @@ const CHAPTER_EXTRA_COLUMNS = [
   ["attachements_id", "TEXT"],
   ["mastery", "TEXT"],
   ["gaps", "TEXT"],
+  ["diagram", "TEXT"],
+  ["mind_card", "TEXT"],
+  ["error_log", "TEXT"],
+  ["definitions", "TEXT"],
+  ["key_concepts", "TEXT"],
+  ["translations", "TEXT"],
 ];
 let chapterColumnsReady = false;
 
