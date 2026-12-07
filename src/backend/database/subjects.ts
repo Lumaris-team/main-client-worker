@@ -140,6 +140,7 @@ const CHAPTER_EXTRA_COLUMNS = [
   ["key_concepts", "TEXT"],
   ["translations", "TEXT"],
   ["lesson_scope", "TEXT DEFAULT 'chapter'"],
+  ["evaluations", "TEXT"],
 ];
 let chapterColumnsReady = false;
 
