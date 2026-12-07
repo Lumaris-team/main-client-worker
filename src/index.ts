@@ -203,6 +203,15 @@ export default {
             body: JSON.stringify(body ?? {}),
           }));
           const edData = await edRes.json().catch(() => ({}));
+          // Any ED-side failure (incl. login/session errors) still returns
+          // the last D1 snapshot in parallel — the UI keeps rendering
+          // stale-but-real data instead of a bare error.
+          if (edData?.error || edData?.ed_session_cold) {
+            try {
+              const cached = await getEdSnapshot(env);
+              if (cached) edData.cached = cached;
+            } catch { /* snapshot is best-effort */ }
+          }
           try { await storeEdImport(env, body); } catch (e) { console.error("ed_imports trace failed:", e?.message); }
           try { await storeEdTimetable(env, edData?.data?.timetable?.timetable?.json ?? edData?.data?.timetable); } catch { /* best-effort */ }
           resp = edData;

@@ -2,7 +2,7 @@
 // Backed by `subjects_data` (chapters + generation_jobs) and Workers AI.
 
 import { AsyncLocalStorage } from "node:async_hooks";
-import { aiRun } from "../ai_client.js";
+import { aiRun, aiTranscribe } from "../ai_client.js";
 import {
   ensureChapterColumns, normalizeFlashcards, parseCourseDays, serializeCourseDays,
 } from "../database/subjects.js";
@@ -2364,7 +2364,7 @@ export async function LearningFunction(env, subpath, method, body) {
     "course-plan", "course-section", "flashcards", "synthesis", "activities",
     "feedback", "ask", "test-report", "ai-comment", "ai-fill", "learn",
     "learn-debrief", "edit-course", "clean-lesson", "session-finish",
-    "sync-flashcards", "chapter-visuals", "chapter-definitions",
+    "sync-flashcards", "chapter-visuals", "chapter-definitions", "transcribe",
   ].includes(action) || (action === "session-start" && body?.activity_type === "exercise");
   if (needsAI && !env.AI_CLIENT) throw new Error("AI_CLIENT service binding is not configured");
   if (env.subjects_data) await ensureChapterColumns(env.subjects_data).catch(() => {});
@@ -2403,6 +2403,11 @@ export async function LearningFunction(env, subpath, method, body) {
       case "chapter-visuals": return await chapterVisuals(env, body?.lesson_id);
       case "chapter-definitions": return await chapterLexicon(env, body?.lesson_id);
       case "clean-lesson": return await cleanLesson(env, body);
+      case "transcribe": {
+        const res: any = await aiTranscribe(env, { audio: body?.audio, mime: body?.mime });
+        if (!res?.ok) throw new Error(res?.error || "Transcription failed");
+        return { text: String(res?.text || "") };
+      }
       default: throw new Error(`Unknown learning action: ${action}`);
     }
     }
