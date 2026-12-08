@@ -63,10 +63,10 @@ export async function aiRun(env, {
 
 // Speech-to-text via ai-client-worker → Groq Whisper. Used by the lesson
 // import voice tab on browsers without the Web Speech API.
-export async function aiTranscribe(env, { audio, mime }: any = {}) {
+export async function aiTranscribe(env, { audio, mime, lang }: any = {}) {
   return await aiFetch(env, "transcribe", {
     method: "POST",
-    body: { audio, mime },
+    body: { audio, mime, lang },
   });
 }
 
