@@ -5,9 +5,9 @@
 //   1. AI Search — semantic retrieval over the D1-backed instances
 //      (lumaris-subjects / lumaris-learning / lumaris-timetable /
 //      lumaris-school), filtered by lesson/subject metadata.
-//   2. Fallback descriptors — when AI Search is unavailable or returns
-//      nothing, the relevant chapter columns are assembled directly from
-//      D1, per action, without duplicating what the prompt already embeds.
+//   2. Fallback full rows — when AI Search is unavailable or returns
+//      nothing, the complete D1 row(s) are dumped to the model, per action,
+//      without duplicating what the prompt already embeds.
 //
 // The block is injected inside ai()/fastAI() via AsyncLocalStorage so every
 // call site is covered without touching each prompt.
@@ -19,31 +19,17 @@ import { aiSearch } from "../ai_client.js";
 export const aiRequestCtx = new AsyncLocalStorage();
 
 // Course generation / rewrite already receives the complete source material
-// — searching the index there would only add noise and latency.
-const SKIP_ACTIONS = new Set(["course-plan", "course-section", "edit-course"]);
+// — searching the index there would only add noise and latency. Same for
+// course import cleaning (clean-lesson) and the post-course visuals/lexicon
+// (their prompts already embed the full course). The section assistant
+// builds its own scoped D1 context — never AI Search.
+const SKIP_ACTIONS = new Set([
+  "course-plan", "course-section", "edit-course",
+  "clean-lesson", "chapter-visuals", "chapter-definitions", "assistant",
+]);
 
-// Per-action chapter columns for the descriptor fallback. Raw sources
-// (raw_lessons, raw_recorded_lessons) are deliberately excluded everywhere:
-// the generated course already distills them — including both would feed the
-// model the same knowledge twice.
-const ACTION_FIELDS = {
-  synthesis: ["body", "diagram", "mind_card", "definitions", "key_concepts", "translations", "error_log", "mastery", "gaps"],
-  ask: ["body", "definitions", "key_concepts", "error_log"],
-  learn: ["body", "definitions", "key_concepts", "error_log", "mastery", "gaps"],
-  "learn-debrief": ["body", "definitions", "key_concepts", "error_log", "mastery", "gaps"],
-  "session-finish": ["body", "definitions", "key_concepts", "error_log"],
-  "session-start": ["body", "definitions", "key_concepts", "error_log"],
-  feedback: ["body", "definitions", "key_concepts", "error_log"],
-  "ai-comment": ["body", "definitions", "teacher_notes"],
-  "test-report": ["body", "definitions", "key_concepts", "error_log", "tests_results", "teacher_notes"],
-  "ai-fill": ["teacher_notes", "definitions", "key_concepts"],
-  activities: ["body", "key_concepts", "definitions"],
-  flashcards: ["body", "key_concepts", "definitions"],
-  "sync-flashcards": ["body", "flashcards", "key_concepts", "definitions"],
-  "chapter-visuals": ["body", "mind_card", "diagram"],
-  "chapter-definitions": ["body", "definitions", "key_concepts", "translations"],
-};
-const DEFAULT_FIELDS = ["body", "definitions", "key_concepts", "error_log"];
+// NOTE: the search-failure fallback no longer filters columns — it dumps the
+// whole D1 row(s) so the model sees everything the table holds.
 
 const FIELD_LABELS = {
   body: "COURS",
@@ -84,9 +70,9 @@ const ACTION_LABELS = {
 const INSTANCES = ["lumaris-subjects", "lumaris-learning", "lumaris-timetable", "lumaris-school"];
 const MAX_CHUNKS = 10;
 const MAX_CONTEXT_CHARS = 9000;
-const FIELD_CLIP = 6000;
-const CHAPTER_CLIP = 4000; // per field, per chapter in synthesis fallback
-const MAX_DESCRIPTOR_CHARS = 16000;
+const FIELD_CLIP = 12000; // per column, single-chapter fallback
+const CHAPTER_CLIP = 6000; // per column, per chapter in synthesis fallback
+const MAX_DESCRIPTOR_CHARS = 48000;
 
 const clip = (s, n) => {
   const t = String(s ?? "");
@@ -152,14 +138,16 @@ async function loadChapter(env, lessonId) {
     .bind(lessonId).first().catch(() => null);
 }
 
-function chapterBlock(ch, fields, perFieldClip = FIELD_CLIP) {
+// Full-row dump: every populated column of the D1 row, in table order.
+// Used when AI Search fails — the model gets the complete line(s), not a
+// per-action column subset.
+function chapterBlock(ch, perFieldClip = FIELD_CLIP) {
   const parts = [`### ${ch.lesson_name || `Chapitre ${ch.lesson_id}`} (lesson_id=${ch.lesson_id}, subject_id=${ch.subject_id})`];
-  for (const f of fields) {
-    const v = ch[f];
+  for (const [key, v] of Object.entries(ch)) {
     if (v === undefined || v === null || v === "") continue;
-    let text = typeof v === "string" ? v : JSON.stringify(v);
+    const text = typeof v === "string" ? v : JSON.stringify(v);
     if (!text.trim()) continue;
-    parts.push(`--- ${FIELD_LABELS[f] || f} ---\n${clip(text, perFieldClip)}`);
+    parts.push(`--- ${FIELD_LABELS[key] || key} ---\n${clip(text, perFieldClip)}`);
   }
   return parts.join("\n");
 }
@@ -182,21 +170,19 @@ async function recentSessions(env, { chapterId, subjectId, limit = 5 }) {
 }
 
 async function descriptorContext(env, store, { lessonId, subjectId }) {
-  const fields = ACTION_FIELDS[store.action] || DEFAULT_FIELDS;
   const blocks = [];
 
   if (store.action === "synthesis") {
-    // Subject-wide (or global) review: one condensed block per chapter —
-    // course + visuals + lexicon + errors + mastery, never the raw sources.
+    // Subject-wide (or global) review: the full D1 row of each chapter.
     if (!env.subjects_data) return "";
     const q = subjectId
       ? env.subjects_data.prepare("SELECT * FROM chapters WHERE subject_id = ? ORDER BY lesson_id LIMIT 14").bind(subjectId)
       : env.subjects_data.prepare("SELECT * FROM chapters ORDER BY subject_id, lesson_id LIMIT 14");
     const chapters = (await q.all().catch(() => ({ results: [] }))).results || [];
-    for (const ch of chapters) blocks.push(chapterBlock(ch, fields, CHAPTER_CLIP));
+    for (const ch of chapters) blocks.push(chapterBlock(ch, CHAPTER_CLIP));
   } else if (lessonId) {
     const ch = await loadChapter(env, lessonId);
-    if (ch) blocks.push(chapterBlock(ch, fields));
+    if (ch) blocks.push(chapterBlock(ch));
   }
 
   // Sessions are cheap context for debrief/feedback-style actions.
@@ -248,7 +234,7 @@ export async function workspaceContext(env, prompt, store) {
         // AI Search unavailable or empty → D1 descriptors.
         const desc = await descriptorContext(env, store, { lessonId, subjectId }).catch(() => "");
         if (desc) {
-          block = `=== DESCRIPTEURS DU CHAPITRE/DOSSIER (recherche sémantique indisponible) ===\n${desc}`;
+          block = `=== LIGNES D1 COMPLÈTES (recherche sémantique indisponible) ===\n${desc}`;
         }
       }
       if (!block) return "";

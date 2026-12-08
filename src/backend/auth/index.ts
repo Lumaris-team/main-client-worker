@@ -45,6 +45,86 @@ export async function Auth(env, path, method, body, request) {
     }
   }
 
+  // POST /api/auth/remember { username, oneTimeToken } -> { sessionId }
+  // Creates the persistent "rester connecté" session — the site worker stores
+  // the returned id in an HttpOnly cookie on the site domain.
+  if (path === "remember" && method === "POST") {
+    const username = String(body?.username || "").trim();
+    const oneTimeToken = String(body?.oneTimeToken || "");
+    if (!username || !oneTimeToken) return { valid: false, reason: "missing_params" };
+    const authWorker = env.AUTH_CLIENT_WORKER;
+    if (!authWorker) return { valid: false, reason: "binding_missing" };
+    try {
+      const response = await authWorker.fetch("https://authentication-client-worker/api/session/create", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": ip,
+          "X-Lumaris-Client-IP": ip,
+        },
+        body: JSON.stringify({ username, oneTimeToken }),
+      });
+      if (!response.ok) return { valid: false, reason: "auth_worker_error" };
+      const data = await response.json();
+      if (!data?.sessionId) return { valid: false, reason: "auth_worker_error" };
+      return { valid: true, sessionId: data.sessionId };
+    } catch (e) {
+      console.error("AUTH_WORKER_ERROR:", e);
+      return { valid: false, reason: "auth_worker_error" };
+    }
+  }
+
+  // POST /api/auth/session-resolve { sessionId } -> { jwt, oneTimeToken, username, role }
+  // Cookie-session bootstrap: mints a fresh JWT + rotated one-time token.
+  if (path === "session-resolve" && method === "POST") {
+    const sessionId = String(body?.sessionId || "");
+    if (!sessionId) return { valid: false, reason: "missing_params" };
+    const authWorker = env.AUTH_CLIENT_WORKER;
+    if (!authWorker) return { valid: false, reason: "binding_missing" };
+    try {
+      const response = await authWorker.fetch("https://authentication-client-worker/api/session/resolve", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": ip,
+          "X-Lumaris-Client-IP": ip,
+        },
+        body: JSON.stringify({ sessionId }),
+      });
+      if (!response.ok) return { valid: false, reason: "auth_worker_error" };
+      const data = await response.json();
+      return {
+        valid: !!data?.jwt,
+        jwt: data?.jwt,
+        oneTimeToken: data?.oneTimeToken,
+        username: data?.username,
+        role: data?.role || "student",
+      };
+    } catch (e) {
+      console.error("AUTH_WORKER_ERROR:", e);
+      return { valid: false, reason: "auth_worker_error" };
+    }
+  }
+
+  // POST /api/auth/session-revoke { sessionId } -> { revoked: true }
+  if (path === "session-revoke" && method === "POST") {
+    const sessionId = String(body?.sessionId || "");
+    if (!sessionId) return { valid: false, reason: "missing_params" };
+    const authWorker = env.AUTH_CLIENT_WORKER;
+    if (!authWorker) return { valid: false, reason: "binding_missing" };
+    try {
+      await authWorker.fetch("https://authentication-client-worker/api/session/revoke", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "CF-Connecting-IP": ip, "X-Lumaris-Client-IP": ip },
+        body: JSON.stringify({ sessionId }),
+      });
+      return { valid: true, revoked: true };
+    } catch (e) {
+      console.error("AUTH_WORKER_ERROR:", e);
+      return { valid: false, reason: "auth_worker_error" };
+    }
+  }
+
   // POST /api/auth/verify-jwt  { jwt } -> { valid, payload }
   if (path === "verify-jwt" && method === "POST") {
     const jwt = String(body?.jwt || "");
