@@ -195,6 +195,26 @@ async function getSubject(env, subjectId) {
   return env.subjects_data.prepare("SELECT * FROM subjects WHERE subject_id = ?").bind(Number(subjectId)).first();
 }
 
+// One-line factual descriptor of the subject injected into generation prompts
+// so the model knows WHICH subject it is working on and its configured
+// features (foreign language, tools…). Returns "" when unknown.
+async function subjectContextLine(env, subjectId) {
+  const s = await getSubject(env, subjectId);
+  if (!s) return "";
+  const name = String(s.subject_name || "").trim();
+  if (!name) return "";
+  const isFL = !!(Number(s.is_foreign_language) || s.is_foreign_language === true);
+  const fl = String(s.foreign_language || "").trim();
+  const feats = [];
+  if (Number(s.chapters_diagram)) feats.push("chapter diagrams enabled");
+  if (Number(s.has_calculator)) feats.push("calculator tool");
+  if (Number(s.has_converter)) feats.push("unit converter tool");
+  if (Number(s.has_readings)) feats.push("book readings feature");
+  return `SUBJECT CONTEXT: this chapter belongs to the school subject "${name}"` +
+    (isFL ? ` — it is a FOREIGN LANGUAGE subject${fl ? ` (target language: ${fl})` : ""}; keep target-language content in that language and provide translations where relevant` : "") +
+    (feats.length ? ` — enabled features: ${feats.join(", ")}` : "") + ".";
+}
+
 async function updateChapter(env, lessonId, fields) {
   const keys = Object.keys(fields);
   if (!keys.length) return;
@@ -233,6 +253,7 @@ function sliceForSection(source, index, total) {
 async function coursePlan(env, body) {
   const ch = await getChapter(env, body?.lesson_id);
   if (!ch) throw new Error("Chapter not found");
+  const subjCtx = await subjectContextLine(env, ch.subject_id).catch(() => "");
   const source = truncate(chapterSource(ch), 45000);
   if (!source.trim()) throw new Error("No raw content to generate from — import a lesson first");
 
@@ -240,7 +261,7 @@ async function coursePlan(env, body) {
   const keyConcepts = (Array.isArray(body?.key_concepts) ? body.key_concepts : String(body?.key_concepts || "").split(/[\n;,]+/))
     .map((s) => String(s || "").trim()).filter(Boolean).slice(0, 40);
 
-  const prompt = `You are an expert curriculum designer. Below is the RAW source material for a school chapter (it may be messy OCR/notes — extract ALL information, miss nothing important).
+  const prompt = `You are an expert curriculum designer. ${subjCtx ? subjCtx + "\n" : ""}Below is the RAW source material for a school chapter (it may be messy OCR/notes — extract ALL information, miss nothing important).
 ${keyConcepts.length ? `\nThe teacher flagged these KEY CONCEPTS as especially important — every one MUST be explicitly covered by dedicated sections or key points:\n${keyConcepts.map((c) => `- ${c}`).join("\n")}\n` : ""}
 Produce a detailed course outline as STRICT JSON only (no markdown, no commentary):
 {"title": "<chapter title>", "sections": [{"title": "...", "goal": "what this section teaches", "key_points": ["...", "..."]}]}
@@ -317,12 +338,13 @@ async function courseSection(env, body) {
   if (payload.done?.[i]) return { section: i, done: true, progress: progressOf(payload) };
 
   const ch = await getChapter(env, job.lesson_id);
+  const subjCtx = await subjectContextLine(env, ch?.subject_id).catch(() => "");
   const source = chapterSource(ch);
   const excerpt = truncate(sliceForSection(source, i, sections.length), 30000);
   const prev = i > 0 ? sections[i - 1].title : "";
   const keyConcepts = Array.isArray(payload.key_concepts) ? payload.key_concepts : [];
 
-  const prompt = `You are writing a complete, exhaustive school course in markdown. This is section ${i + 1}/${sections.length}: "${sections[i].title}".
+  const prompt = `You are writing a complete, exhaustive school course in markdown. ${subjCtx ? subjCtx + "\n" : ""}This is section ${i + 1}/${sections.length}: "${sections[i].title}".
 Goal: ${sections[i].goal || "cover the topic thoroughly"}.
 Key points to cover: ${(sections[i].key_points || []).join("; ") || "all relevant content"}.
 ${keyConcepts.length ? `Priority concepts the teacher flagged — each must be explicitly taught in this course: ${keyConcepts.join("; ")}.` : ""}
@@ -408,13 +430,15 @@ async function chapterVisuals(env, lessonId, opts: { diagram?: boolean } = {}) {
   const source = truncate(chapterSource(ch), 16000);
   if (!course.trim() && !source.trim()) throw new Error("No course content to visualize");
 
+  const subjCtx = await subjectContextLine(env, ch.subject_id).catch(() => "");
   const context = `=== COURSE ===\n${course || "(not generated yet)"}\n\n=== RAW SOURCE ===\n${source || "(none)"}`;
   const fields: any = {};
   const updated: string[] = [];
+  const subjLine = subjCtx ? `${subjCtx}\n` : "";
 
   // 1) Mind map — ALWAYS generated, dedicated call so the JSON is not truncated.
   try {
-    const prompt = `You are a visual-learning designer. Below is a school chapter's generated course (and its raw source). Build a mind map that helps the student MEMORIZE the content.
+    const prompt = `You are a visual-learning designer. ${subjLine}Below is a school chapter's generated course (and its raw source). Build a mind map that helps the student MEMORIZE the content.
 
 ${MIND_CARD_SPEC}
 
@@ -434,7 +458,7 @@ ${context}`;
   // 2) Animated diagram — only when the user asked for schemas.
   if (wantDiagram) {
     try {
-      const prompt = `You are a visual-learning designer. Below is a school chapter's generated course (and its raw source). Build ONE scientific/educational figure that helps the student MEMORIZE the content.
+      const prompt = `You are a visual-learning designer. ${subjLine}Below is a school chapter's generated course (and its raw source). Build ONE scientific/educational figure that helps the student MEMORIZE the content.
 
 ${DIAGRAM_SPEC}
 
@@ -500,7 +524,8 @@ async function chapterLexicon(env, lessonId) {
     ? `- translations : cette matière est une LANGUE ÉTRANGÈRE — extrais OBLIGATOIREMENT le vocabulaire du cours avec ses traductions (max 120 termes, langue = langue du cours). Ne renvoie JAMAIS {"items":[]} si le cours contient du vocabulaire.`
     : `- translations : UNIQUEMENT si le cours porte sur une langue étrangère ou contient du vocabulaire à traduire — sinon renvoie {"items":[]} VIDE. Ne mets JAMAIS de traduction ni de contenu inutile : une section sans objet doit rester vide.`;
 
-  const prompt = `Tu es un annotateur pédagogique. À partir du cours ci-dessous, extrais le lexique à mémoriser.
+  const subjCtx = await subjectContextLine(env, ch.subject_id).catch(() => "");
+  const prompt = `Tu es un annotateur pédagogique.${subjCtx ? ` ${subjCtx}` : ""} À partir du cours ci-dessous, extrais le lexique à mémoriser.
 
 Réponds UNIQUEMENT avec ce JSON strict :
 {"definitions":[{"term":"le terme","definition":"définition concise","example":"exemple court optionnel","kind":"definition|vocabulaire|notion|formule"}],
@@ -582,7 +607,8 @@ async function flashcards(env, body) {
   // Optional focus: generate cards ONLY around weak notions (lacunes).
   const focus = String(body?.focus || "").trim().slice(0, 2000);
   const focusBlock = focus ? `\nPRIORITY TARGET — the student is weak on these notions, EVERY card must cover them: ${focus}\n` : "";
-  const prompt = `You are an expert flashcard designer. From the course material below, create EVERY flashcard needed to memorize it — miss nothing: definitions, formulas, dates, names, mechanisms, comparisons, exceptions.${focusBlock}
+  const subjCtx = await subjectContextLine(env, ch.subject_id).catch(() => "");
+  const prompt = `You are an expert flashcard designer.${subjCtx ? ` ${subjCtx}` : ""} From the course material below, create EVERY flashcard needed to memorize it — miss nothing: definitions, formulas, dates, names, mechanisms, comparisons, exceptions.${focusBlock}
 
 Respond with STRICT JSON only:
 {"flashcards": [{"learn": "notion or skill this card teaches", "front": "question or cloze (use ___ for hidden parts)", "back": "complete answer", "hint": "short optional clue", "ai_commentary": "brief pedagogical note about the key idea or common trap", "tags": ["topic"], "difficulty": "easy|medium|hard", "kind": "qa|cloze|reverse|formula|concept"}]}
@@ -1498,9 +1524,11 @@ async function synthesis(env, body) {
   const from = dayOffset(through, -(days - 1));
   const mode = body?.mode === "flashcards" ? "flashcards" : "exercises";
   const subjectId = Number(body?.subject_id) || 0;
+  // Book chapters (is_book) are readings, not course content — excluded.
+  const bookFilter = "AND COALESCE(is_book, 0) = 0";
   const query = subjectId
-    ? env.subjects_data.prepare("SELECT * FROM chapters WHERE subject_id = ? ORDER BY lesson_id").bind(subjectId)
-    : env.subjects_data.prepare("SELECT * FROM chapters ORDER BY subject_id, lesson_id");
+    ? env.subjects_data.prepare(`SELECT * FROM chapters WHERE subject_id = ? ${bookFilter} ORDER BY lesson_id`).bind(subjectId)
+    : env.subjects_data.prepare(`SELECT * FROM chapters WHERE 1=1 ${bookFilter} ORDER BY subject_id, lesson_id`);
   const chapters = (await query.all()).results || [];
   const subjectRows = (await env.subjects_data.prepare("SELECT subject_id, subject_name FROM subjects").all()).results || [];
   const subjectNames = new Map(subjectRows.map((row) => [Number(row.subject_id), row.subject_name || ""]));
@@ -1841,7 +1869,8 @@ async function ask(env, body) {
   if (!question) throw new Error("question is required");
 
   const source = truncate(chapterSource(ch), 30000);
-  const prompt = `You are a patient tutor. Answer the student's question using ONLY the course material below (supplement with general knowledge only when the material is silent, and say so).
+  const subjCtx = await subjectContextLine(env, ch.subject_id).catch(() => "");
+  const prompt = `You are a patient tutor.${subjCtx ? ` ${subjCtx}` : ""} Answer the student's question using ONLY the course material below (supplement with general knowledge only when the material is silent, and say so).
 Chapter: ${ch.lesson_name || "untitled"}${ch.lesson_description ? ` — ${ch.lesson_description}` : ""}
 
 === COURSE MATERIAL ===
@@ -1866,6 +1895,8 @@ async function aiComment(env, body) {
     label = ch.lesson_name || "chapter";
     context = [
       subject?.subject_name && `Subject: ${subject.subject_name}`,
+      (Number(subject?.is_foreign_language) || subject?.is_foreign_language === true) && `Foreign language subject${subject?.foreign_language ? ` — target language: ${subject.foreign_language}` : ""}`,
+      [Number(subject?.chapters_diagram) && "chapter diagrams", Number(subject?.has_calculator) && "calculator", Number(subject?.has_converter) && "unit converter", Number(subject?.has_readings) && "book readings"].filter(Boolean).join(", ") && `Enabled features: ${[Number(subject?.chapters_diagram) && "chapter diagrams", Number(subject?.has_calculator) && "calculator", Number(subject?.has_converter) && "unit converter", Number(subject?.has_readings) && "book readings"].filter(Boolean).join(", ")}`,
       `Chapter: ${ch.lesson_name || "untitled"}`,
       ch.lesson_description && `Description: ${ch.lesson_description}`,
       ch.teacher_notes && `Teacher notes (how she tests & expectations): ${ch.teacher_notes}`,
@@ -1884,6 +1915,8 @@ async function aiComment(env, body) {
     const chList = (chapters || []).map((c) => `- ${c.lesson_name || "untitled"}${c.lesson_description ? `: ${c.lesson_description}` : ""}${c.teacher_notes ? ` (notes prof: ${c.teacher_notes})` : ""}`).join("\n");
     context = [
       `Subject: ${subject.subject_name || "untitled"}`,
+      (Number(subject.is_foreign_language) || subject.is_foreign_language === true) && `Foreign language subject${subject.foreign_language ? ` — target language: ${subject.foreign_language}` : ""}`,
+      [Number(subject.chapters_diagram) && "chapter diagrams", Number(subject.has_calculator) && "calculator", Number(subject.has_converter) && "unit converter", Number(subject.has_readings) && "book readings"].filter(Boolean).join(", ") && `Enabled features: ${[Number(subject.chapters_diagram) && "chapter diagrams", Number(subject.has_calculator) && "calculator", Number(subject.has_converter) && "unit converter", Number(subject.has_readings) && "book readings"].filter(Boolean).join(", ")}`,
       subject.comments && `Comments: ${subject.comments}`,
       subject.tests_comments && `Tests comments: ${subject.tests_comments}`,
       subject.teacher_notes && `Teacher notes (how she tests & expectations): ${subject.teacher_notes}`,
@@ -2301,13 +2334,20 @@ async function cleanLesson(env, body) {
   if (!text) throw new Error("No text to clean");
   const instructions = String(body?.instructions || "").trim().slice(0, 2000);
   const source = String(body?.source || "import").slice(0, 40);
+  // Optional chapter/subject link — the frontend passes it when the import
+  // happens inside a chapter so the AI knows the subject and its features.
+  let subjCtx = "";
+  try {
+    const ch = body?.lesson_id ? await getChapter(env, body.lesson_id) : null;
+    subjCtx = await subjectContextLine(env, ch?.subject_id ?? body?.subject_id).catch(() => "");
+  } catch { /* best-effort */ }
 
   const clip = (s, n) => {
     const t = String(s ?? "");
     return t.length > n ? `${t.slice(0, n)}\n[…truncated…]` : t;
   };
 
-  const prompt = `You are a meticulous lesson-text editor. Below is raw text extracted from a student's lesson source (${source}) — it may contain recognition errors from OCR, voice transcription or typing.
+  const prompt = `You are a meticulous lesson-text editor.${subjCtx ? ` ${subjCtx}` : ""} Below is raw text extracted from a student's lesson source (${source}) — it may contain recognition errors from OCR, voice transcription or typing.
 
 YOUR JOB:
 1. Fix recognition/transcription errors using your real knowledge of the subject: correct spellings (e.g. irregular verbs, poetry lines, technical terms, formulas, dates, names), fix broken sentences, restore proper punctuation and paragraph structure.
@@ -2374,8 +2414,9 @@ async function editCourse(env, body) {
     allowRaw ? "RAW LESSON TEXT (the source notes the course was built from)" : "",
     allowFlash ? "FLASHCARDS (decide only — the system regenerates them if needed)" : "",
   ].filter(Boolean).join("\n- ");
+  const subjCtx = await subjectContextLine(env, ch.subject_id).catch(() => "");
 
-  const prompt = `You are a meticulous course editor. The student reports this issue / requests this change:
+  const prompt = `You are a meticulous course editor.${subjCtx ? ` ${subjCtx}` : ""} The student reports this issue / requests this change:
 
 « ${instruction} »
 
@@ -2604,7 +2645,7 @@ export async function LearningFunction(env, subpath, method, body) {
       case "clean-lesson": return await cleanLesson(env, body);
       case "assistant": return await assistantAnswer(env, body);
       case "transcribe": {
-        const res: any = await aiTranscribe(env, { audio: body?.audio, mime: body?.mime });
+        const res: any = await aiTranscribe(env, { audio: body?.audio, mime: body?.mime, lang: body?.lang });
         if (!res?.ok) throw new Error(res?.error || "Transcription failed");
         return { text: String(res?.text || "") };
       }

@@ -106,6 +106,12 @@ const SUBJECT_EXTRA_COLUMNS = [
   ["teacher_notes", "TEXT"],
   ["attachements_id", "TEXT"],
   ["is_foreign_language", "INTEGER DEFAULT 0"],
+  ["foreign_language", "TEXT"],
+  ["icon_id", "TEXT"],
+  ["chapters_diagram", "INTEGER DEFAULT 0"],
+  ["has_calculator", "INTEGER DEFAULT 0"],
+  ["has_converter", "INTEGER DEFAULT 0"],
+  ["has_readings", "INTEGER DEFAULT 0"],
 ];
 let subjectColumnsReady = false;
 
@@ -141,6 +147,7 @@ const CHAPTER_EXTRA_COLUMNS = [
   ["translations", "TEXT"],
   ["lesson_scope", "TEXT DEFAULT 'chapter'"],
   ["evaluations", "TEXT"],
+  ["is_book", "INTEGER DEFAULT 0"],
 ];
 let chapterColumnsReady = false;
 
