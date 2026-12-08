@@ -56,7 +56,7 @@ const QUESTION_FORMAT_SPEC = `Each question MUST declare "format" — the displa
 - DataTable: prompt built around a pipe table of data — answer: plain string
 - Image: question about a figure; details {"image":"url or description","caption":"..."} — answer: plain string
 - SingleChoice/MultipleChoice: details {"options":["..."]} — answer {"index":n} / {"indexes":[n,...]}
-- TrueFalse: details {"statement":"..."} — answer {"value":true|false}
+- TrueFalse: details {"statement":"...","justification":true|false} — "justification":true ONLY when a written justification is genuinely useful (conceptual trap, common mistake); answer {"value":true|false,"justification":"<text, only when asked>"}
 - ShortTextInput/LongTextInput: details {"placeholder":"..."} — answer {"text":"..."}
 - NumberInput: answer {"number":n} · MathInput: {"expression":"..."} · CodeInput: {"code":"..."}
 - FillBlanks: prompt contains ___ blanks — answer {"blanks":["..."]}
@@ -257,7 +257,15 @@ Rules:
 
   // Reuse an unfinished course job if present, else create one.
   const existing = await latestCourseJob(env, body.lesson_id);
-  const payload = JSON.stringify({ outline: sections, done: sections.map(() => false), source_len: source.length, key_concepts: keyConcepts });
+  const payload = JSON.stringify({
+    outline: sections,
+    done: sections.map(() => false),
+    source_len: source.length,
+    key_concepts: keyConcepts,
+    // User checkbox: may the AI build animated diagrams? The mind map is
+    // ALWAYS built — only the schema is opt-in/out.
+    with_diagram: body?.with_diagram !== false,
+  });
   let jobId;
   if (existing && existing.status !== "done") {
     jobId = existing.job_id;
@@ -354,8 +362,9 @@ FORMAT CONTRACT (the frontend renders exactly this — follow it strictly):
     payload: JSON.stringify(payload),
   });
   if (allDone) {
-    // Course complete → also build the mind map + animated diagram visuals + definitions.
-    try { await chapterVisuals(env, job.lesson_id); } catch {}
+    // Course complete → mind map always; diagram only when the user asked
+    // for schemas at generation time; definitions always.
+    try { await chapterVisuals(env, job.lesson_id, { diagram: payload.with_diagram !== false }); } catch {}
     try { await chapterLexicon(env, job.lesson_id); } catch {}
   }
   return { section: i, done: true, progress: progressOf(payload), status: allDone ? "done" : "running" };
@@ -365,23 +374,33 @@ FORMAT CONTRACT (the frontend renders exactly this — follow it strictly):
 // Both are stored as JSON TEXT on chapters.mind_card / chapters.diagram — never images.
 // Inner text uses the exact course markup contract (markdown + ::: encadrés + LaTeX).
 
-const VISUALS_SPEC = `VISUAL OUTPUT CONTRACT — produce TWO JSON objects:
+const MIND_CARD_SPEC = `MIND-MAP OUTPUT CONTRACT — produce ONE JSON object {"mind_card": <root node>}:
 
-1) "mind_card": a nested mind-map. Node shape:
-{"type":"root|frame|node|leaf|group","title":"short label","color":"#rrggbb or palette key (cyan|violet|blue|green|orange|pink|gray)","fill":"solid|soft|none","border":"solid|dashed|dotted|none","text":"<course markup: markdown, lists, :::note/:::important/:::exemple/:::formule encadrés, LaTeX>","children":[<same node shape — nest as deep as the content needs>],"links":[{"from":<child index>,"to":<child index>,"label":"optional","arrow":"forward|back|both|none","curve":true|false}]}
+Node shape:
+{"type":"root|frame|node|leaf|group","title":"short label","color":"#rrggbb or palette key (cyan|violet|blue|green|orange|pink|gray|red|yellow|teal)","fill":"solid|soft|none","border":"solid|dashed|dotted|none","text":"<course markup: markdown, lists, :::note/:::important/:::exemple/:::formule encadrés, LaTeX>","children":[<same node shape — nest as deep as the content needs>],"links":[{"from":<child index>,"to":<child index>,"label":"optional","arrow":"forward|back|both|none","curve":true|false}]}
 - Exactly ONE node has type "root" (the chapter title). "frame" = big rounded container, "node" = idea box, "leaf" = small detail pill, "group" = thematic cluster.
-- "links" connect CHILDREN of the same node by their index in "children" (0-based). Use them for cross-relations the tree cannot express.
-- "text" uses the SAME markup as the course body — the frontend renders it with the course renderer. Keep each node's text short (a definition, a formula, a step).
+- MIRROR THE COURSE STRUCTURE: root = chapter, first-level children = the course's ## sections IN ORDER, deeper levels = that section's ### subsections and key ideas. Do not invent branches that are not in the course.
+- "links" connect CHILDREN of the same node by their index in "children" (0-based). Use them sparingly for real cross-relations.
+- "text" uses the SAME markup as the course body — the frontend renders it with the course renderer. Keep each node's text SHORT: a definition, a formula, a step — never a paragraph.`;
 
-2) "diagram": an animated schema/figure. Shape:
-{"width":1000,"height":640,"nodes":[{"id":"a1","kind":"box|circle|diamond|pill|icon","x":0.08,"y":0.15,"w":0.2,"h":0.13,"title":"...","text":"<course markup>","color":"#rrggbb or palette key","fill":"solid|soft|none","border":"solid|dashed|dotted|none","tag":"A","icon":"book|bolt|target|clock|users|warning|check|star|brain|link|none"}],"edges":[{"from":"a1","to":"a2","label":"...","arrow":"forward|back|both|none","style":"straight|curve|orthogonal","animated":true,"duration":1.4,"color":"#rrggbb or palette key"}],"labels":[{"id":"l1","x":0.5,"y":0.08,"text":"...","tag":"B","style":"chip|banner"}]}
+const DIAGRAM_SPEC = `DIAGRAM OUTPUT CONTRACT — produce ONE JSON object {"diagram": <figure>|null}:
+
+Figure shape:
+{"width":1000,"height":640,"nodes":[{"id":"a1","kind":"box|circle|diamond|pill|icon|atom|tube|beaker|flask","x":0.08,"y":0.15,"w":0.2,"h":0.13,"title":"...","text":"<course markup>","color":"#rrggbb or palette key","fill":"solid|soft|none","border":"solid|dashed|dotted|none","tag":"A","icon":"book|bolt|target|clock|users|warning|check|star|brain|link|flask|microscope|dna|magnet|none"}],"edges":[{"from":"a1","to":"a2","label":"...","arrow":"forward|back|both|none","style":"straight|curve|orthogonal","animated":true,"duration":1.4,"color":"#rrggbb or palette key"}],"labels":[{"id":"l1","x":0.5,"y":0.08,"text":"...","tag":"B","style":"chip|banner"}]}
 - x/y/w/h are NORMALIZED 0..1 fractions of the canvas — the renderer scales responsively. Nodes must not overlap; leave margins.
-- "tag" assigns a short letter/id (A, B, C…) to nodes or floating labels so exercises/quizzes can reference them ("place label A on…", "which tag marks…"). Tag the elements a student would be asked about.
-- "edges" animate on render (draw-on + flowing dash). Use "animated":true on the main flow arrows.
-- Pick the diagram TYPE that fits the content: process flow, cycle, hierarchy, comparison, timeline, cause→effect, anatomy/labeling. A labeling/anatomy diagram MUST use tags on the parts and matching tags on the labels list.
-- Only include a diagram when the course genuinely benefits from a visual (processes, cycles, structures, comparisons, labeled parts). Otherwise return "diagram": null.`;
+- "tag" assigns a short letter/id (A, B, C…) to nodes or floating labels so exercises/quizzes can reference them. Tag the elements a student would be asked about.
+- "edges" animate on render (draw-on + flowing dash). Use "animated":true on the main flow arrows — EXCEPT for molecular bonds (see below).
 
-async function chapterVisuals(env, lessonId) {
+SCIENTIFIC FIGURES — for science chapters, build a REAL scientific figure, not a generic flowchart:
+- MOLÉCULE / schéma de Lewis / réaction : atoms = nodes kind "atom" (or "circle") titled with the element symbol (H, C, O, N, Cl…) and colored per element convention (H white/gray, O red, N blue, C dark, Cl green); bonds = edges with "arrow":"none","style":"straight","animated":false — one edge per bond, put the bond order in the edge "label" ("simple", "double", "triple") or draw parallel edges for double/triple bonds.
+- CELLULE / anatomie / organe : organelles and parts = nodes ("circle" for rounded parts like nucleus/membrane, "box" otherwise) with "tag" letters; names go in node "title" or the "labels" list — exactly like a labeled textbook diagram.
+- MONTAGE EXPÉRIMENTAL / TP / protocole : apparatus = kind "tube" (tube à essai), "beaker" (bécher), "flask" (erlenmeyer/ballon), "box" (support, étuve, balance); reagents, steps and measurements = labeled nodes/edges along the procedure.
+- SCHÉMA DE PHYSIQUE / CHIMIE / SVT générique : components and flows as nodes/edges, tags on the parts students must identify.
+- Pick the figure TYPE that fits the content BEST among: molecule, cell/anatomy, lab setup, process flow, cycle, hierarchy, comparison, timeline, cause→effect. A labeling/anatomy figure MUST use tags on the parts and matching tags on the labels list.
+- The figure must teach ONE concrete thing from THIS chapter (its molecule, cell, experiment or mechanism) — never a generic decoration. If nothing in the course genuinely benefits from a visual, return "diagram": null.`;
+
+async function chapterVisuals(env, lessonId, opts: { diagram?: boolean } = {}) {
+  const wantDiagram = opts.diagram !== false;
   const ch = await getChapter(env, lessonId);
   if (!ch) throw new Error("Chapter not found");
   const days = parseCourseDays(ch.body, ch.session_date);
@@ -389,34 +408,56 @@ async function chapterVisuals(env, lessonId) {
   const source = truncate(chapterSource(ch), 16000);
   if (!course.trim() && !source.trim()) throw new Error("No course content to visualize");
 
-  const prompt = `You are a visual-learning designer. Below is a school chapter's generated course (and its raw source). Build TWO complementary visuals that help the student MEMORIZE the content.
+  const context = `=== COURSE ===\n${course || "(not generated yet)"}\n\n=== RAW SOURCE ===\n${source || "(none)"}`;
+  const fields: any = {};
+  const updated: string[] = [];
 
-${VISUALS_SPEC}
+  // 1) Mind map — ALWAYS generated, dedicated call so the JSON is not truncated.
+  try {
+    const prompt = `You are a visual-learning designer. Below is a school chapter's generated course (and its raw source). Build a mind map that helps the student MEMORIZE the content.
+
+${MIND_CARD_SPEC}
 
 Rules:
-- Cover the WHOLE chapter, not just one section — the mind map mirrors the course structure; the diagram captures the single most useful visual relationship.
-- Text inside nodes uses the course markup contract (encadrés :::, LaTeX for formulas).
 - Everything in French (or the course's language).
-- Respond with STRICT JSON only: {"mind_card":{...},"diagram":{...}|null}
+- Respond with STRICT JSON only: {"mind_card":{...}}
 
-=== COURSE ===
-${course || "(not generated yet)"}
+${context}`;
+    const parsed = extractJSON(await ai(env, prompt, 14000));
+    const spec = parsed?.mind_card;
+    if (spec && typeof spec === "object") {
+      fields.mind_card = JSON.stringify(spec);
+      updated.push("mind_card");
+    }
+  } catch { /* mind map failure must not block the diagram */ }
 
-=== RAW SOURCE ===
-${source || "(none)"}`;
+  // 2) Animated diagram — only when the user asked for schemas.
+  if (wantDiagram) {
+    try {
+      const prompt = `You are a visual-learning designer. Below is a school chapter's generated course (and its raw source). Build ONE scientific/educational figure that helps the student MEMORIZE the content.
 
-  const raw = await ai(env, prompt, 16000);
-  const parsed = extractJSON(raw);
-  const fields: any = {};
-  if (parsed?.mind_card && typeof parsed.mind_card === "object") {
-    fields.mind_card = JSON.stringify(parsed.mind_card);
+${DIAGRAM_SPEC}
+
+Rules:
+- Everything in French (or the course's language).
+- Respond with STRICT JSON only: {"diagram":{...}|null}
+
+${context}`;
+      const parsed = extractJSON(await ai(env, prompt, 8000));
+      if (parsed?.diagram && typeof parsed.diagram === "object") {
+        fields.diagram = JSON.stringify(parsed.diagram);
+        updated.push("diagram");
+      }
+    } catch { /* diagram is optional */ }
+  } else if (ch.diagram) {
+    // Schemas disabled → drop any previously generated diagram.
+    fields.diagram = null;
+    updated.push("diagram");
   }
-  if (parsed?.diagram && typeof parsed.diagram === "object") {
-    fields.diagram = JSON.stringify(parsed.diagram);
-  }
-  if (!Object.keys(fields).length) throw new Error("AI did not return visuals");
+
+  if (!updated.length) throw new Error("AI did not return visuals");
   await updateChapter(env, lessonId, fields);
-  return { updated: Object.keys(fields) };
+  return { updated };
 }
 
 function progressOf(payload) {
@@ -909,15 +950,25 @@ Réponds uniquement en JSON strict :
 {"questions":[{"format":"<format>","question":"...","details":{...données du format, {} si inutile...},"answer":<réponse attendue>,"explanation":"correction expliquée brièvement","hint":"indice sans révéler la réponse","difficulty":1}]}
 Utilise une difficulté entière de 1 à 5. N'invente aucune information absente du cours.
 
+${DIVERSITY_RULES}
+
 ${source}${focusBlock}`;
-  const parsed = extractJSON(await ai(env, prompt, 8000));
-  if (!Array.isArray(parsed?.questions) || !parsed.questions.length) {
-    throw new Error("L’IA n’a pas généré d’exercices valides");
+  const parseQuestions = (raw) => {
+    const parsed = extractJSON(raw);
+    if (!Array.isArray(parsed?.questions) || !parsed.questions.length) return null;
+    const questions = parsed.questions.slice(0, count)
+      .map((q, index) => normalizeFormattedQuestion(q, index, difficulty))
+      .filter(Boolean);
+    return questions.length ? questions : null;
+  };
+  let questions = parseQuestions(await ai(env, prompt, 8000));
+  if (!questions) throw new Error("L’IA n’a pas généré d’exercices valides");
+
+  // Homogeneous output → one corrective retry, keep the more varied result.
+  if (tooHomogeneous(questions, (q) => q?.format)) {
+    const retry = parseQuestions(await ai(env, `${prompt}\n\nREMINDER: ta première version utilisait trop peu de formats différents. Tu DOIS utiliser au moins 4 formats différents et aucun format ne doit dépasser ~30 % des questions.`, 8000));
+    if (retry && moreVaried(retry, questions, (q) => q?.format)) questions = retry;
   }
-  const questions = parsed.questions.slice(0, count)
-    .map((q, index) => normalizeFormattedQuestion(q, index, difficulty))
-    .filter(Boolean);
-  if (!questions.length) throw new Error("L’IA n’a pas généré d’exercices corrigibles");
   return questions;
 }
 
@@ -932,12 +983,26 @@ async function startLearningSession(env, body) {
     throw new Error("Unknown learning activity");
   }
   const method = String(body?.method || activityType);
+
+  // Optional linked chapter (focus_lesson_id): exercises apply this lesson —
+  // typically a global method lesson — to that chapter's content. The session
+  // is STORED under the focus chapter so it appears in the chapter it actually
+  // tests (and mastery/debrief land on the right chapter).
+  let focusChapter = null;
+  const focusId = Number(body?.focus_lesson_id) || 0;
+  if (activityType === "exercise" && focusId > 0 && focusId !== lessonId) {
+    const fc = await getChapter(env, focusId);
+    if (fc) focusChapter = { id: fc.lesson_id, name: fc.lesson_name, course: courseOnlySource(fc), row: fc };
+  }
+  const storageChapter = focusChapter?.row || chapter;
+  const storageLessonId = Number(storageChapter.lesson_id) || lessonId;
+
   const activeRow = await db.prepare(
     `SELECT * FROM learning_sessions
      WHERE chapter_id = ? AND activity_type = ? AND method = ?
        AND status IN ('active', 'awaiting_save')
      ORDER BY updated_at DESC LIMIT 1`
-  ).bind(lessonId, activityType, method).first();
+  ).bind(storageLessonId, activityType, method).first();
   if (activeRow) {
     const taskId = Number(body?.task_id) || null;
     if (taskId && !activeRow.linked_tasks_id) {
@@ -946,15 +1011,6 @@ async function startLearningSession(env, body) {
       activeRow.linked_tasks_id = taskId;
     }
     return { requires_choice: true, session: sessionResponse(decodeSession(activeRow)) };
-  }
-
-  // Optional linked chapter (focus_lesson_id): exercises apply this lesson —
-  // typically a global method lesson — to that chapter's content.
-  let focusChapter = null;
-  const focusId = Number(body?.focus_lesson_id) || 0;
-  if (activityType === "exercise" && focusId > 0 && focusId !== lessonId) {
-    const fc = await getChapter(env, focusId);
-    if (fc) focusChapter = { id: fc.lesson_id, name: fc.lesson_name, course: courseOnlySource(fc) };
   }
 
   let questions = [];
@@ -1008,7 +1064,7 @@ async function startLearningSession(env, body) {
 
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
-  const subject = await getSubject(env, chapter.subject_id);
+  const subject = await getSubject(env, storageChapter.subject_id);
   const content = {
     questions,
     ...(activityType === "test" ? {
@@ -1042,8 +1098,8 @@ async function startLearningSession(env, body) {
        metrics_json, created_at, updated_at, linked_tasks_id)
      VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, '[]', ?, ?, ?, ?)`
   ).bind(
-    id, Number(chapter.subject_id) || null, subject?.subject_name || null,
-    lessonId, chapter.lesson_name || "Chapitre", activityType, method, difficulty,
+    id, Number(storageChapter.subject_id) || null, subject?.subject_name || null,
+    storageLessonId, storageChapter.lesson_name || "Chapitre", activityType, method, difficulty,
     questions.length, JSON.stringify(content), JSON.stringify(progress),
     JSON.stringify(metrics), now, now,
     Number(body?.task_id) || null,
@@ -1655,6 +1711,38 @@ Component payload shapes:
 - TableCompletion: {"headers":["..."],"rows":[["...",null,...]]}; answer: {"cells":[[r,c,value],...]}
 - ErrorCorrection: {"text":"text containing errors","errors":[{"wrong":"...","right":"..."}]}; answer: {"corrections":[{"wrong":"...","right":"..."}]}`;
 
+// Format diversity enforcement: the AI tends to collapse onto one or two
+// display formats (mostly free text). Measure the distribution and, when it
+// is too homogeneous, retry once with an explicit corrective instruction and
+// keep whichever result is more varied.
+function varietyStats(items, keyOf) {
+  const counts = new Map();
+  for (const it of items) {
+    const k = String(keyOf(it) || "?");
+    counts.set(k, (counts.get(k) || 0) + 1);
+  }
+  const top = Math.max(0, ...counts.values());
+  return { distinct: counts.size, topShare: items.length ? top / items.length : 1 };
+}
+
+function tooHomogeneous(items, keyOf) {
+  const s = varietyStats(items, keyOf);
+  return items.length >= 4 && (s.distinct < 3 || s.topShare > 0.4);
+}
+
+function moreVaried(candidate, current, keyOf) {
+  const c = varietyStats(candidate, keyOf), p = varietyStats(current, keyOf);
+  if (c.distinct !== p.distinct) return c.distinct > p.distinct;
+  return c.topShare < p.topShare;
+}
+
+const DIVERSITY_RULES = `CRITICAL — FORMAT VARIETY (mandatory):
+- Use AT LEAST 4 different display formats across the set; ideally 5+.
+- No single format may represent more than ~30% of the items.
+- Prefer INTERACTIVE formats (SingleChoice, MultipleChoice, TrueFalse, FillBlanks, MatchingPairs, DragSort/OrderingExercise, CategorySort, TableCompletion, TimelineBuilder, ErrorCorrection, DiagramBuilder) over free-text inputs.
+- LongTextInput/ShortTextInput/RichText are allowed only when a written answer is truly required — never as the default.
+- This is NOT a chat: every item is a standalone exercise with a concrete answer, never a conversational exchange.`;
+
 async function activities(env, body) {
   const ch = await getChapter(env, body?.lesson_id);
   if (!ch) throw new Error("Chapter not found");
@@ -1685,19 +1773,31 @@ Respond with STRICT JSON only:
 {"activities": [ ...${count} activity objects... ]}
 
 Rules:
-- Vary components — do not repeat the same type unless content demands it.
 - Every activity must be answerable from the course content; answers must be exact and unambiguous.
-- JSON only.`;
+- JSON only.
 
-  const raw = await ai(env, `${prompt}\n\n=== COURSE ===\n${source}${focusBlock}`, 8000);
-  const parsed = extractJSON(raw);
-  const list = Array.isArray(parsed?.activities) ? parsed.activities : null;
-  if (!list?.length) throw new Error("AI did not return valid activities");
-  for (const a of list) {
-    if (a && typeof a === "object") {
-      if (!a.component && a.format) a.component = a.format;
-      a.format = a.component;
+${DIVERSITY_RULES}`;
+
+  const parseList = (raw) => {
+    const parsed = extractJSON(raw);
+    const list = Array.isArray(parsed?.activities) ? parsed.activities : null;
+    if (!list?.length) return null;
+    for (const a of list) {
+      if (a && typeof a === "object") {
+        if (!a.component && a.format) a.component = a.format;
+        a.format = a.component;
+      }
     }
+    return list;
+  };
+
+  let list = parseList(await ai(env, `${prompt}\n\n=== COURSE ===\n${source}${focusBlock}`, 8000));
+  if (!list) throw new Error("AI did not return valid activities");
+
+  // Homogeneous output → one corrective retry, keep the more varied result.
+  if (tooHomogeneous(list, (a) => a?.component)) {
+    const retry = parseList(await ai(env, `${prompt}\n\n=== COURSE ===\n${source}${focusBlock}\n\nREMINDER: your previous draft used too few distinct components. You MUST use at least 4 different components and no component may exceed ~30% of the set.`, 8000));
+    if (retry?.length && moreVaried(retry, list, (a) => a?.component)) list = retry;
   }
 
   const payload = {
@@ -2358,6 +2458,104 @@ ${clip(ch.teacher_notes, 4000) || "(none)"}`;
   };
 }
 
+// ---------- section assistant (workspace Q/R, scoped per section) ----------
+// One lightweight endpoint for the four workspace sections — each scope dumps
+// the relevant D1 (never AI Search) so the model answers from real data.
+
+const ASSISTANT_SCOPES = {
+  subjects: {
+    label: "Matières & chapitres",
+    hint: "L'étudiant te pose une question depuis la section Matières du workspace. Réponds à partir des matières et chapitres listés ci-dessous (cours, notions, évaluations). Sois concret et pédagogique.",
+  },
+  tasks: {
+    label: "Tâches & planning",
+    hint: "L'étudiant te pose une question depuis la section Tâches du workspace. Réponds à partir des tâches, récurrentes et événements listés ci-dessous (échéances, matières liées, statut). Aide à prioriser et organiser.",
+  },
+  notes: {
+    label: "Notes & devoirs",
+    hint: "L'étudiant te pose une question depuis la section Notes du workspace. Réponds à partir des notes et devoirs ÉcoleDirecte listés ci-dessous (moyennes, évaluations, devoirs à rendre). Sois précis sur les chiffres.",
+  },
+  timetable: {
+    label: "Emploi du temps",
+    hint: "L'étudiant te pose une question depuis la section Emploi du temps du workspace. Réponds à partir de l'emploi du temps listé ci-dessous (cours, horaires, salles, jours). Aide à s'organiser.",
+  },
+};
+
+const ASSISTANT_MAX_CHARS = 24000;
+
+async function dumpRows(db, sql, binds = [], clipEach = 500, maxRows = 60) {
+  if (!db) return "";
+  try {
+    const { results } = await db.prepare(sql).bind(...binds).all();
+    const rows = (results || []).slice(0, maxRows);
+    if (!rows.length) return "";
+    return rows.map((r) => truncate(JSON.stringify(r), clipEach)).join("\n");
+  } catch { return ""; }
+}
+
+async function assistantContext(env, scope, body) {
+  const parts = [];
+  if (scope === "subjects") {
+    const subs = await dumpRows(env.subjects_data,
+      "SELECT subject_id, subject_name, ed_subject_code, ed_subject_name, teacher_notes FROM subjects ORDER BY subject_id", [], 400, 40);
+    if (subs) parts.push(`=== MATIÈRES ===\n${subs}`);
+    const chs = await dumpRows(env.subjects_data,
+      `SELECT lesson_id, subject_id, lesson_name, lesson_scope, session_date, substr(COALESATE(body,''),1,700) AS body_excerpt, substr(COALESATE(mastery,''),1,300) AS mastery FROM chapters ORDER BY subject_id, lesson_id`, [], 900, 60);
+    if (chs) parts.push(`=== CHAPITRES ===\n${chs}`);
+  } else if (scope === "tasks") {
+    for (const t of ["tasks", "repeat_tasks", "events", "repeat_events"]) {
+      const rows = await dumpRows(env.timetable, `SELECT * FROM ${t} ORDER BY rowid DESC`, [], 450, 40);
+      if (rows) parts.push(`=== ${t.toUpperCase()} ===\n${rows}`);
+    }
+  } else if (scope === "notes") {
+    const marks = await dumpRows(env.school_data,
+      "SELECT mark_id, periode, matiere, titre, note, note_sur, coefficient, date, commentaire, source FROM ed_marks ORDER BY date DESC", [], 400, 120);
+    if (marks) parts.push(`=== NOTES & DEVOIRS (ed_marks) ===\n${marks}`);
+    const hw = await dumpRows(env.school_data, "SELECT * FROM homeworks ORDER BY rowid DESC", [], 400, 60);
+    if (hw) parts.push(`=== DEVOIRS (homeworks) ===\n${hw}`);
+  } else if (scope === "timetable") {
+    const tt = await dumpRows(env.school_data,
+      "SELECT id, payload, created_at FROM ed_timetable WHERE id = 1", [], 14000, 1);
+    if (tt) parts.push(`=== EMPLOI DU TEMPS (ed_timetable) ===\n${tt}`);
+    const imp = await dumpRows(env.school_data,
+      "SELECT kind, eleve_id, created_at, substr(payload,1,3000) AS payload_excerpt FROM ed_imports ORDER BY id DESC", [], 3200, 3);
+    if (imp) parts.push(`=== DERNIÈRES SYNCS ÉCOLEDIRECTE ===\n${imp}`);
+  }
+  // Optional subject focus when the user is inside a subject detail.
+  const subjectId = Number(body?.subject_id);
+  if (scope === "subjects" && Number.isFinite(subjectId) && subjectId > 0) {
+    parts.push(`=== CHAPITRES DE LA MATIÈRE FOCUS (subject_id=${subjectId}) ===\n(voir la liste complète ci-dessus — réponds en priorité sur cette matière)`);
+  }
+  return truncate(parts.filter(Boolean).join("\n\n"), ASSISTANT_MAX_CHARS);
+}
+
+async function assistantAnswer(env, body) {
+  const scope = String(body?.scope || "");
+  const cfg = ASSISTANT_SCOPES[scope];
+  if (!cfg) throw new Error(`Unknown assistant scope: ${scope}`);
+  const question = String(body?.question || "").trim();
+  if (!question) throw new Error("question is required");
+  if (question.length > 4000) throw new Error("question too long");
+
+  const context = await assistantContext(env, scope, body).catch(() => "");
+  const prompt = `Tu es l'assistant Lumaris de la section « ${cfg.label} ».
+${cfg.hint}
+
+RÈGLES :
+- Réponds en français, en Markdown (le frontend le rend : titres, listes, tableaux, **gras**, formules LaTeX \\(...\\)).
+- Appuie-toi UNIQUEMENT sur les données ci-dessous — si la réponse n'y figure pas, dis-le honnêtement au lieu d'inventer.
+- Sois concis et directement utile (3-10 lignes en général, plus si la question l'exige).
+
+=== DONNÉES DE LA SECTION ===
+${context || "(aucune donnée disponible pour le moment)"}
+
+=== QUESTION ===
+${question}`;
+
+  const answer = await ai(env, prompt, 3000);
+  return { answer: String(answer || "").trim(), scope };
+}
+
 export async function LearningFunction(env, subpath, method, body) {
   const action = String(subpath || "").replace(/^\/+|\/+$/g, "") || "";
   const needsAI = [
@@ -2365,6 +2563,7 @@ export async function LearningFunction(env, subpath, method, body) {
     "feedback", "ask", "test-report", "ai-comment", "ai-fill", "learn",
     "learn-debrief", "edit-course", "clean-lesson", "session-finish",
     "sync-flashcards", "chapter-visuals", "chapter-definitions", "transcribe",
+    "assistant",
   ].includes(action) || (action === "session-start" && body?.activity_type === "exercise");
   if (needsAI && !env.AI_CLIENT) throw new Error("AI_CLIENT service binding is not configured");
   if (env.subjects_data) await ensureChapterColumns(env.subjects_data).catch(() => {});
@@ -2403,6 +2602,7 @@ export async function LearningFunction(env, subpath, method, body) {
       case "chapter-visuals": return await chapterVisuals(env, body?.lesson_id);
       case "chapter-definitions": return await chapterLexicon(env, body?.lesson_id);
       case "clean-lesson": return await cleanLesson(env, body);
+      case "assistant": return await assistantAnswer(env, body);
       case "transcribe": {
         const res: any = await aiTranscribe(env, { audio: body?.audio, mime: body?.mime });
         if (!res?.ok) throw new Error(res?.error || "Transcription failed");
