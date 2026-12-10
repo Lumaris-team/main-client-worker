@@ -5,7 +5,7 @@ import { CheckGradesWorkflow } from "./workflows/check_grades.js";
 // ÉcoleDirecte lives in ed-client-worker and MEGA storage in
 // mega-client-worker, both reached through service bindings — this worker
 // only proxies /api/ed/* and /api/files/* requests to them.
-import { aiProxy } from "./backend/ai_client.js";
+import { aiProxy, aiModels } from "./backend/ai_client.js";
 import { Cache } from "./backend/cache/index.js";
 import { Auth } from "./backend/auth/index.js";
 import { verifySessionToken } from "./backend/auth/session.js";
@@ -19,10 +19,13 @@ import { storeEdImport, storeEdTimetable, getEdSnapshot } from "./backend/databa
 import { DevicesFunction } from "./backend/database/devices.js";
 import { SubjectsFunction } from "./backend/database/subjects.js";
 import { DumpFunction } from "./backend/database/dump.js";
+import { ExportFunction, ImportFunction } from "./backend/database/transfer.js";
 import { LearningFunction } from "./backend/learning/index.js";
 import { ToolsFunction } from "./backend/tools/index.js";
 import { StatsFunction } from "./backend/settings/stats.js";
 import { CustomizationFunction } from "./backend/settings/customization.js";
+import { CredentialsFunction } from "./backend/settings/credentials.js";
+import { WorkspaceFunction } from "./backend/settings/workspace.js";
   
 import { sendMail } from "./backend/notifications/mail.js";
 
@@ -223,10 +226,32 @@ export default {
             const v = headers.get(h);
             if (v) edHeaders.set(h, v);
           }
+          // ED cloud file download returns raw bytes — stream it through
+          // instead of the JSON {resp} wrapper used by every other route.
+          if (sub.startsWith("files/download/")) {
+            const dlRes = await env.ED_CLIENT.fetch(new Request(`https://ed.internal/${sub}`, {
+              method,
+              headers: edHeaders,
+            }));
+            const dlHeaders = new Headers(corsHeaders);
+            for (const h of ["content-type", "content-disposition"]) {
+              const v = dlRes.headers.get(h);
+              if (v) dlHeaders.set(h, v);
+            }
+            return new Response(dlRes.body, { status: dlRes.status, headers: dlHeaders });
+          }
+          // Multipart bodies (files/upload) must be forwarded as FormData —
+          // JSON.stringify(FormData) would silently drop the file. The
+          // client content-type carries a stale boundary, so it is dropped
+          // and fetch regenerates it.
+          const isForm = typeof FormData !== "undefined" && body instanceof FormData;
+          const fwdHeaders = new Headers(edHeaders);
+          if (isForm) fwdHeaders.delete("content-type");
           const edRes = await env.ED_CLIENT.fetch(new Request(`https://ed.internal/${sub}`, {
             method,
-            headers: edHeaders,
-            body: method === "GET" || method === "HEAD" ? undefined : JSON.stringify(body ?? {}),
+            headers: fwdHeaders,
+            body: method === "GET" || method === "HEAD" ? undefined
+              : isForm ? body : JSON.stringify(body ?? {}),
           }));
           const edData = await edRes.json().catch(() => ({}));
           // Session-cold responses carry a structured marker the client needs
@@ -269,10 +294,20 @@ export default {
           resp = await ToolsFunction(env, url.pathname.slice("/api/tools/".length), method, body);
         } else if (url.pathname === "/api/dump" || url.pathname === "/api/dump/") {
           resp = await DumpFunction(env, method);
+        } else if (url.pathname === "/api/settings/export" || url.pathname === "/api/settings/export/") {
+          resp = await ExportFunction(env);
+        } else if (url.pathname === "/api/settings/import" || url.pathname === "/api/settings/import/") {
+          resp = await ImportFunction(env, method, body);
         } else if (url.pathname === "/api/settings/stats" || url.pathname === "/api/settings/stats/") {
           resp = await StatsFunction(env);
         } else if (url.pathname === "/api/settings/customization" || url.pathname === "/api/settings/customization/") {
           resp = await CustomizationFunction(env, url.pathname.slice("/api/settings/customization".length), method, body, session.payload);
+        } else if (url.pathname === "/api/settings/credentials" || url.pathname.startsWith("/api/settings/credentials/")) {
+          resp = await CredentialsFunction(env, url.pathname.slice("/api/settings/credentials".length), method, body);
+        } else if (url.pathname === "/api/settings/workspace" || url.pathname === "/api/settings/workspace/") {
+          resp = await WorkspaceFunction(env, method, body, session.payload);
+        } else if (url.pathname === "/api/settings/ai-models" || url.pathname === "/api/settings/ai-models/") {
+          resp = await aiModels(env, url.searchParams.get("provider") || "");
         } else if (url.pathname === "/api/devices" || url.pathname === "/api/devices/") {
           resp = await DevicesFunction(env, method, body);
         } else if (url.pathname === "/api/tasks" || url.pathname === "/api/tasks/" || url.pathname.startsWith("/api/tasks/")) {
@@ -280,7 +315,7 @@ export default {
         } else if (url.pathname === "/api/subjects" || url.pathname === "/api/subjects/" || url.pathname.startsWith("/api/subjects/")) {
           resp = await SubjectsFunction(env, url.pathname.slice("/api/subjects/".length), method, body);
         } else if (url.pathname === "/api/learning" || url.pathname === "/api/learning/" || url.pathname.startsWith("/api/learning/")) {
-          resp = await LearningFunction(env, url.pathname.slice("/api/learning/".length), method, body);
+          resp = await LearningFunction(env, url.pathname.slice("/api/learning/".length), method, body, session.payload);
         };
         // Return response
         return new Response(JSON.stringify({

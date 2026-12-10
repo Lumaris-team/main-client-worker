@@ -1,11 +1,17 @@
 import { aiLimits } from "../ai_client.js";
 import { getStorageStats } from "../database/storage_stats.js";
 
-// D1 databases holding the app data. `timetable` is the tasks/events DB,
-// `subjects_data` holds subjects & chapters.
+// Every D1 database with its logical (user-facing) name — never the raw
+// binding name. `timetable` holds tasks/events/lookups, `school_data` is
+// the ÉcoleDirecte mirror, `learning` the study sessions & mastery.
 const D1_DATABASES = [
-  { key: "timetable", label: "Tâches & événements", binding: "timetable", capacityGB: 5 },
+  { key: "timetable", label: "Tâches & emploi du temps", binding: "timetable", capacityGB: 5 },
   { key: "subjects_data", label: "Matières & chapitres", binding: "subjects_data", capacityGB: 5 },
+  { key: "school_data", label: "ÉcoleDirecte", binding: "school_data", capacityGB: 5 },
+  { key: "emails", label: "Emails", binding: "emails", capacityGB: 5 },
+  { key: "settings", label: "Paramètres & préférences", binding: "settings", capacityGB: 5 },
+  { key: "storage", label: "Fichiers & stockage", binding: "storage", capacityGB: 5 },
+  { key: "learning", label: "Apprentissage & progression", binding: "learning", capacityGB: 5 },
 ];
 
 // Friendly French labels for known tables; unknown tables keep their name.
@@ -26,6 +32,25 @@ const TABLE_LABELS = {
   attention: "Niveaux d'attention",
   folders: "Dossiers",
   templates: "Templates",
+  homeworks: "Devoirs",
+  marks: "Notes",
+  timetable_mirror: "Emploi du temps (ED)",
+  ed_homeworks: "Devoirs (ED)",
+  learning_sessions: "Sessions d'apprentissage",
+  mastery: "Maîtrise",
+  notion_scores: "Scores par notion",
+  error_log: "Erreurs récurrentes",
+  files: "Fichiers",
+  file_meta: "Méta fichiers",
+  customization: "Personnalisation",
+  personalization: "Personnalisation",
+  securities: "Sécurité",
+  workspace_prefs: "Préférences workspace",
+  accounts: "Comptes",
+  important: "Importants",
+  personal: "Personnels",
+  support: "Support",
+  other: "Autres",
 };
 
 const tableLabel = (name) => TABLE_LABELS[name] || name;

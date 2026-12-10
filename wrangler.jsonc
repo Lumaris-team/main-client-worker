@@ -36,6 +36,10 @@
     {
       "binding": "AI_CLIENT",
       "service": "ai-client-worker"
+    },
+    {
+      "binding": "UPDATER",
+      "service": "update-client-account"
     }
   ],
   "d1_databases": [

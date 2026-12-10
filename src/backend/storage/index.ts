@@ -28,6 +28,14 @@ async function ensureStorageTables(db) {
   if (tablesReady) return;
   await db.prepare(FILES_TABLE_SQL).run();
   await db.prepare(AI_TABLE_SQL).run();
+  // Multi-source files: "mega" rows keep id = MEGA node ID; "ed" rows use the
+  // ÉcoleDirecte UNC path as id and store it again in remote_path.
+  for (const ddl of [
+    "ALTER TABLE files ADD COLUMN source TEXT NOT NULL DEFAULT 'mega'",
+    "ALTER TABLE files ADD COLUMN remote_path TEXT",
+  ]) {
+    try { await db.prepare(ddl).run(); } catch { /* column already exists */ }
+  }
   await db.prepare("CREATE INDEX IF NOT EXISTS idx_files_path ON files(path)").run();
   await db.prepare("CREATE INDEX IF NOT EXISTS idx_files_name ON files(name)").run();
   await db.prepare('CREATE INDEX IF NOT EXISTS idx_ai_status ON "artificial-intelligence"(status)').run();
@@ -39,7 +47,9 @@ function normalizeSlashes(p) {
 }
 
 // path stored in DB is lumaris/-relative, e.g. "files/attachments/tasks/x.pdf"
-export async function registerFile(env, { id, path, name, size }) {
+// source: "mega" (default, id = MEGA node id) or "ed" (id = ED UNC path,
+// remote_path = same UNC — the deep reference ED needs for download).
+export async function registerFile(env, { id, path, name, size, source = "mega", remote_path = null }) {
   if (!env.storage || !id) return;
   const db = env.storage;
   await ensureStorageTables(db);
@@ -47,15 +57,21 @@ export async function registerFile(env, { id, path, name, size }) {
   const cleanName = String(name || cleanPath.split("/").pop() || "").slice(0, 255);
   await db
     .prepare(
-      `INSERT INTO files (id, path, name, size, last_modified)
-       VALUES (?, ?, ?, ?, ?)
+      `INSERT INTO files (id, path, name, size, last_modified, source, remote_path)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          path = excluded.path,
          name = excluded.name,
          size = excluded.size,
-         last_modified = excluded.last_modified`
+         last_modified = excluded.last_modified,
+         source = excluded.source,
+         remote_path = excluded.remote_path`
     )
-    .bind(String(id), cleanPath, cleanName, Number(size) || 0, new Date().toISOString())
+    .bind(
+      String(id), cleanPath, cleanName, Number(size) || 0, new Date().toISOString(),
+      source === "ed" ? "ed" : "mega",
+      remote_path ? String(remote_path) : null
+    )
     .run();
 }
 
@@ -84,7 +100,7 @@ export async function lookupFiles(env, ids) {
   if (!clean.length) return { files: [] };
   const placeholders = clean.map(() => "?").join(",");
   const { results } = await db
-    .prepare(`SELECT id, path, name, size, last_modified, created FROM files WHERE id IN (${placeholders})`)
+    .prepare(`SELECT id, path, name, size, last_modified, created, source, remote_path FROM files WHERE id IN (${placeholders})`)
     .bind(...clean)
     .all();
   return { files: results || [] };
@@ -99,12 +115,12 @@ export async function listFiles(env, { search, limit }: any = {}) {
   const like = `%${q.replace(/[%_]/g, (c) => `\\${c}`)}%`;
   const { results } = q
     ? await db.prepare(
-        `SELECT id, path, name, size, last_modified, created FROM files
+        `SELECT id, path, name, size, last_modified, created, source, remote_path FROM files
          WHERE name LIKE ? ESCAPE '\\' OR path LIKE ? ESCAPE '\\'
          ORDER BY name COLLATE NOCASE LIMIT ?`
       ).bind(like, like, lim).all()
     : await db.prepare(
-        `SELECT id, path, name, size, last_modified, created FROM files
+        `SELECT id, path, name, size, last_modified, created, source, remote_path FROM files
          ORDER BY name COLLATE NOCASE LIMIT ?`
       ).bind(lim).all();
   return { files: results || [] };
@@ -116,6 +132,16 @@ export async function StorageFunction(env, path, method, body) {
   }
   if (method === "POST" && path === "files/list") {
     return await listFiles(env, body || {});
+  }
+  // Register file rows for non-MEGA sources (ED cloud/workspace) so the
+  // attachments pipeline (lookup → chips → download) stays uniform.
+  // body: { file: {id,path,name,size,source,remote_path} } or { files: [...] }
+  if (method === "POST" && path === "files/register") {
+    const rows = Array.isArray(body?.files) ? body.files : (body?.file ? [body.file] : []);
+    for (const f of rows.slice(0, 100)) {
+      if (f?.id) await registerFile(env, f);
+    }
+    return { registered: rows.length };
   }
   throw new Error("Invalid storage path");
 }

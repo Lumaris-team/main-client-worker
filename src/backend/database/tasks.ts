@@ -42,6 +42,7 @@ const CREATE_DEFAULTS = {
   is_homework: 0,
   push_tasks: 0,
   frequency: "custom",
+  validated: 1,
 };
 
 const columnCache = new Map();
@@ -62,7 +63,16 @@ const TASK_EXTRA_COLUMNS = [
   // Repeat-only: nearest not-done occurrence + completed occurrence days.
   ["next_date", "TEXT"],
   ["done_dates", "TEXT"],
+  // Time-of-day slot: "morning" | "afternoon" | "allday" (NULL = unspecified).
+  ["daypart", "TEXT"],
+  // 0 = auto-created by the ED sync (AI-enriched) and pending user review —
+  // hidden from normal lists until validated in the « Devoirs » queue.
+  // NULL/1 = normal task. See ed-client-worker sync.ts.
+  ["validated", "INTEGER"],
 ];
+// Trash-only column — when the row entered the bin. Drives the 30-day
+// auto-purge in crons-client-worker. Never present on live tables.
+const TRASH_TABLES = new Set(["trash_tasks", "trash_events"]);
 let taskColumnsReady = false;
 
 async function ensureTaskColumns(db) {
@@ -75,6 +85,15 @@ async function ensureTaskColumns(db) {
         if (!existing.has(name)) {
           await db.prepare(`ALTER TABLE ${table} ADD COLUMN ${name} ${decl}`).run();
         }
+      }
+      if (TRASH_TABLES.has(table)) {
+        if (!existing.has("trashed_at")) {
+          await db.prepare(`ALTER TABLE ${table} ADD COLUMN trashed_at TEXT`).run();
+        }
+        // Legacy rows have no trash date — stamp them once so the 30-day
+        // purge has a reference (new deletes always set it in moveRow).
+        await db.prepare(`UPDATE ${table} SET trashed_at = ? WHERE trashed_at IS NULL`)
+          .bind(new Date().toISOString()).run();
       }
       columnCache.delete(table);
     } catch { /* table may not exist yet */ }
@@ -291,6 +310,13 @@ export async function TasksFunction(env, subpath, method, body, session) {
           clauses.push("(title LIKE ? OR text_body LIKE ?)");
           binds.push(`%${body.q}%`, `%${body.q}%`);
         }
+        // validated=0 rows are AI-enriched ED devoirs awaiting review — they
+        // only surface through the « Devoirs » queue (body.unvalidated), never
+        // in the global task lists.
+        if (cols.has("validated")) {
+          if (body?.unvalidated) clauses.push("validated = 0");
+          else clauses.push("(validated IS NULL OR validated <> 0)");
+        }
         if (clauses.length) sql += ` WHERE ${clauses.join(" AND ")}`;
         sql += hasDone ? " ORDER BY is_done ASC, task_id DESC" : " ORDER BY task_id DESC";
         const { results } = await db.prepare(sql).bind(...binds).all();
@@ -381,7 +407,9 @@ export async function TasksFunction(env, subpath, method, body, session) {
       const table = resolveTable(body?.table || "tasks");
       const trash = TRASH_TARGET[table];
       if (!trash) throw new Error(`Cannot trash ${table}`);
-      const moved = await moveRow(db, table, trash, body?.task_id);
+      const moved = await moveRow(db, table, trash, body?.task_id, {
+        trashed_at: new Date().toISOString(),
+      });
       return { deleted: true, from: table, to: trash, task: moved };
     }
 
@@ -415,6 +443,22 @@ export async function TasksFunction(env, subpath, method, body, session) {
       if (!table.startsWith("trash_")) throw new Error("Purge is only allowed on trash tables");
       await db.prepare(`DELETE FROM ${table} WHERE task_id = ?`).bind(Number(body?.task_id)).run();
       return { purged: true, table, task_id: Number(body?.task_id) };
+    }
+
+    case "ed-homeworks": {
+      // ED devoirs mirrored into school_data.homeworks by the ED sync cycle —
+      // readable without a live ÉcoleDirecte session (cold-session safe).
+      const sdb = env.school_data;
+      if (!sdb) return { homeworks: [] };
+      try {
+        const { results } = await sdb.prepare(
+          `SELECT id_devoir, date, title, subject, done, deleted
+           FROM homeworks WHERE deleted = 0 ORDER BY date LIMIT 500`
+        ).all();
+        return { homeworks: results || [] };
+      } catch {
+        return { homeworks: [] };
+      }
     }
 
     case "meta": {
@@ -543,11 +587,15 @@ export async function TasksFunction(env, subpath, method, body, session) {
 
 // A task created from an ÉcoleDirecte homework suggestion carries
 // homeworks_id = the ED idDevoir. Toggling the task checks/unchecks the
-// devoir on ÉcoleDirecte through the ED worker (fire-and-forget on failure:
-// the local toggle already succeeded).
+// devoir on ÉcoleDirecte through the ED worker — but ONLY when the user
+// opted in at link time (additional_data.ed_sync === true). Without the
+// flag the link is purely informational and nothing is written remotely.
 async function syncEdHomework(env, row, done) {
   const raw = row?.homeworks_id;
   if (!raw || !env?.ED_CLIENT) return;
+  let ad = null;
+  try { ad = JSON.parse(row?.additional_data || "{}"); } catch { ad = null; }
+  if (!ad || ad.ed_sync !== true) return;
   const id = String(raw).replace(/\D/g, "");
   if (!/^\d{5}$/.test(id)) return;
   try {
