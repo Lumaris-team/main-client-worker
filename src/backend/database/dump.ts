@@ -5,6 +5,10 @@
 const D1_BINDINGS = ["timetable", "subjects_data", "school_data", "emails", "settings", "storage"];
 const ROW_LIMIT = 100000;
 
+// Live task tables only — trash keeps everything (a pending devoir moved to
+// the bin stays recoverable there).
+const LIVE_TASK_TABLES = new Set(["tasks", "repeat_tasks", "events", "repeat_events"]);
+
 async function dumpDatabase(db) {
   const { results: tables } = await db
     .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '\\_cf\\_%' ESCAPE '\\' ORDER BY name")
@@ -15,7 +19,12 @@ async function dumpDatabase(db) {
       const { results } = await db
         .prepare(`SELECT * FROM "${name.replace(/"/g, '""')}" LIMIT ${ROW_LIMIT}`)
         .all();
-      out[name] = results ?? [];
+      // validated=0 rows are AI-enriched ED devoirs awaiting review — they
+      // only surface in the web « Devoirs » queue, never in global lists,
+      // the iOS mirror or widgets.
+      out[name] = LIVE_TASK_TABLES.has(name)
+        ? (results ?? []).filter((r) => Number(r?.validated ?? 1) !== 0)
+        : (results ?? []);
     } catch (e) {
       out[name] = { error: e?.message || String(e) };
     }

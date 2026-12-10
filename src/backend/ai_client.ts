@@ -46,10 +46,11 @@ export async function aiProxy(env, subPath, method, body, headers, search = "") 
 export async function aiRun(env, {
   model, prompt, maxTokens, gateway = "workspace",
   conversationId, conversationName, titleGenerationModel,
+  context, userId,
 }) {
   const data = await aiFetch(env, "run", {
     method: "POST",
-    body: { model, prompt, maxTokens, gateway, conversationId, conversationName, titleGenerationModel },
+    body: { model, prompt, maxTokens, gateway, conversationId, conversationName, titleGenerationModel, context, userId },
   });
   return {
     ok: !!data?.ok,
@@ -68,6 +69,11 @@ export async function aiTranscribe(env, { audio, mime, lang }: any = {}) {
     method: "POST",
     body: { audio, mime, lang },
   });
+}
+
+// Live model catalog for one provider (settings → AI preferences picker).
+export async function aiModels(env, provider) {
+  return await aiFetch(env, `models?provider=${encodeURIComponent(provider)}`, { method: "GET" });
 }
 
 // AI usage limits (settings stats page).

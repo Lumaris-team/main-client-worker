@@ -97,10 +97,32 @@ async function withWorkspaceContext(env, prompt) {
   return block ? `${block}\n\n${prompt}` : prompt;
 }
 
+// AI preference contexts (settings → workspace → IA). Each learning action
+// maps to one of the four configurable contexts; unknown actions fall back
+// to "assistant".
+const AI_CONTEXTS = {
+  lesson: new Set(["course-plan", "course-section", "edit-course", "clean-lesson", "ai-fill", "chapter-visuals", "chapter-definitions"]),
+  revision: new Set(["flashcards", "sync-flashcards", "review-status", "review-log", "learn", "learn-debrief", "synthesis", "sessions"]),
+  exercise: new Set(["activities", "feedback", "test-report", "ai-comment", "session-start", "session-resume", "session-answer", "session-checkpoint", "session-finish", "session-save", "session-discard"]),
+  assistant: new Set(["ask", "assistant", "transcribe"]),
+};
+
+function aiContextFor(action) {
+  for (const [ctx, set] of Object.entries(AI_CONTEXTS)) if (set.has(action)) return ctx;
+  return "assistant";
+}
+
+function aiPlanOptions() {
+  const store: any = aiRequestCtx.getStore();
+  if (!store) return {};
+  return { context: aiContextFor(store.action), userId: store.userId || null };
+}
+
 async function ai(env, prompt, maxTokens = 4000, conv = null) {
   prompt = await withWorkspaceContext(env, prompt);
-  let res = await aiRun(env, { model: MODEL, prompt, maxTokens, ...(conv || {}) });
-  if (!res?.ok) res = await aiRun(env, { model: FALLBACK_MODEL, prompt, maxTokens, ...(conv || {}) });
+  const plan = aiPlanOptions();
+  let res = await aiRun(env, { model: MODEL, prompt, maxTokens, ...(conv || {}), ...plan });
+  if (!res?.ok) res = await aiRun(env, { model: FALLBACK_MODEL, prompt, maxTokens, ...(conv || {}), ...plan });
   if (!res?.ok) throw new Error(res?.error || "AI request failed");
   noteProvider(res);
   return res.response || "";
@@ -108,10 +130,11 @@ async function ai(env, prompt, maxTokens = 4000, conv = null) {
 
 async function fastAI(env, prompt, maxTokens = 1500, conv = null) {
   prompt = await withWorkspaceContext(env, prompt);
-  const res = await aiRun(env, { model: FAST_MODEL, prompt, maxTokens, ...(conv || {}) });
+  const plan = aiPlanOptions();
+  const res = await aiRun(env, { model: FAST_MODEL, prompt, maxTokens, ...(conv || {}), ...plan });
   if (!res?.ok) {
     // Fall back to the small OSS model if the fast one is unavailable
-    const alt = await aiRun(env, { model: FALLBACK_MODEL, prompt, maxTokens, ...(conv || {}) });
+    const alt = await aiRun(env, { model: FALLBACK_MODEL, prompt, maxTokens, ...(conv || {}), ...plan });
     if (!alt?.ok) throw new Error(alt?.error || res?.error || "AI request failed");
     noteProvider(alt);
     return alt.response || "";
@@ -914,6 +937,76 @@ function courseOnlySource(chapter) {
     .trim();
 }
 
+// Pedagogy context injected into question generators (exercises, tests,
+// activities): what the teacher usually asks, the student's weak notions
+// (lacunes), recurring errors, and questions already asked recently so new
+// sets don't repeat them.
+async function pedagogyContext(env, chapter) {
+  const blocks = [];
+  try {
+    const subject = await getSubject(env, chapter?.subject_id);
+    const teacherBits = [
+      chapter?.teacher_notes && `Chapitre — notes du professeur : ${chapter.teacher_notes}`,
+      subject?.teacher_notes && `Matière — notes du professeur : ${subject.teacher_notes}`,
+    ].filter(Boolean);
+    if (teacherBits.length) {
+      blocks.push(`=== CE QUE LE PROF DEMANDE GÉNÉRALEMENT ===\n${teacherBits.join("\n")}\n→ Adapte le format des questions, la précision attendue des réponses et le vocabulaire à ces attentes (façons de tester, termes employés, niveau d'exigence).`);
+    }
+  } catch { /* non-blocking */ }
+
+  try {
+    let weak = [];
+    const gaps = typeof chapter?.gaps === "string" ? JSON.parse(chapter.gaps || "[]") : (chapter?.gaps || []);
+    if (Array.isArray(gaps) && gaps.length) {
+      weak = gaps.slice(0, 12).map((g) => `- ${typeof g === "string" ? g : g?.notion || g?.name || ""}`).filter(Boolean);
+    } else {
+      const m = typeof chapter?.mastery === "string" ? JSON.parse(chapter.mastery || "{}") : (chapter?.mastery || {});
+      weak = Object.entries(m?.notion_scores || {})
+        .filter(([, v]: any) => (v?.score ?? 100) < 60)
+        .sort((a: any, b: any) => (a[1].score ?? 0) - (b[1].score ?? 0))
+        .slice(0, 10)
+        .map(([n]) => `- ${n}`);
+    }
+    if (weak.length) {
+      blocks.push(`=== LACUNES (notions faibles — à cibler en priorité) ===\n${weak.join("\n")}`);
+    }
+  } catch { /* non-blocking */ }
+
+  try {
+    const log = typeof chapter?.error_log === "string" ? JSON.parse(chapter.error_log || "{}") : (chapter?.error_log || {});
+    const errs = Array.isArray(log?.errors) ? log.errors : [];
+    const top = errs.slice()
+      .sort((a: any, b: any) => (b?.count || 0) - (a?.count || 0))
+      .slice(0, 8);
+    if (top.length) {
+      blocks.push(`=== ERREURS RÉCURRENTES DE L'ÉLÈVE (les exploiter en questions piégées ou reformulations) ===\n${top.map((e: any) => `- ${e?.notion || "?"} : ${String(e?.expected || e?.question || "").slice(0, 140)}${e?.count > 1 ? ` (×${e.count})` : ""}`).join("\n")}`);
+    }
+  } catch { /* non-blocking */ }
+
+  try {
+    const { results } = await learningDB(env).prepare(
+      `SELECT content_json FROM learning_sessions WHERE chapter_id = ? AND status = 'saved' ORDER BY saved_at DESC LIMIT 4`
+    ).bind(Number(chapter?.lesson_id)).all();
+    const seen: string[] = [];
+    for (const row of results || []) {
+      try {
+        const qs = JSON.parse(row.content_json || "{}")?.questions;
+        for (const q of Array.isArray(qs) ? qs : []) {
+          const t = String(q?.question || "").split("\n")[0].trim().slice(0, 110);
+          if (t) seen.push(`- ${t}`);
+          if (seen.length >= 15) break;
+        }
+      } catch { /* skip malformed session */ }
+      if (seen.length >= 15) break;
+    }
+    if (seen.length) {
+      blocks.push(`=== QUESTIONS DÉJÀ POSÉES RÉCEMMENT (ne pas les répéter ni les paraphraser) ===\n${seen.join("\n")}`);
+    }
+  } catch { /* non-blocking */ }
+
+  return blocks.length ? `\n\n${blocks.join("\n\n")}` : "";
+}
+
 // Normalize one AI-generated question/exercise carrying a display "format".
 // Interactive formats get an "activity" payload so frontends render the real
 // component and the feedback endpoint knows which component to judge.
@@ -967,6 +1060,14 @@ async function generateExerciseQuestions(env, chapter, count, difficulty, focus 
   const focusRules = focus?.course
     ? `\n- Au moins 2 exercices DOIVENT être des tâches de rédaction (format LongTextInput) demandant à l'élève de rédiger un paragraphe complet (ou une réponse structurée) appliquant la méthode/le cadre au chapitre ciblé — pas une simple définition. Le "answer" attendu décrit les éléments qu'un bon paragraphe doit contenir.`
     : "";
+  // Occasional plausible-document block: invent ONE realistic French document
+  // tied to the chapter, then ask 2-3 comprehension questions on it. Each
+  // question embeds the document so it stays self-contained.
+  const wantDocument = count >= 5 && Math.random() < 0.4;
+  const docRules = wantDocument
+    ? `\n- DOCUMENT PLAUSIBLE (obligatoire) : invente UN document réaliste et crédible en français, en rapport avec le chapitre (affiche, annonce, menu, horaire, article de presse, encart publicitaire, formulaire, message, programme, tableau de résultats, recette, texte administratif…). Le document doit contenir des informations précises et exploitables (dates, prix, horaires, noms, chiffres, conditions, exceptions). Rédige-le en markdown (~1200-2000 caractères) et INTÈGRE-LE en entier dans le champ "question" de chacune des 2-3 questions de compréhension qui s'y rapportent — chaque question doit être auto-suffisante (l'élève ne voit qu'une question à la fois). Varie les angles : repérage d'information, inférence, calcul à partir des données, vocabulaire, intention de l'auteur, comparaison d'options. Le "answer" de ces questions doit citer l'information exacte du document.`
+    : "";
+  const pedagogy = await pedagogyContext(env, chapter);
   const prompt = `Tu es un professeur expert. À partir exclusivement du cours ci-dessous, crée ${count} exercices courts en français, progressifs et adaptés à une difficulté ${difficulty}/5.
 Choisis pour chaque exercice le "format" d'affichage le plus adapté à la notion testée — varie les formats (ne fais pas que du texte libre). Chaque question doit être corrigible sans ambiguïté et couvrir une notion importante différente si possible.${focusRules}
 
@@ -974,9 +1075,9 @@ ${QUESTION_FORMAT_SPEC}
 
 Réponds uniquement en JSON strict :
 {"questions":[{"format":"<format>","question":"...","details":{...données du format, {} si inutile...},"answer":<réponse attendue>,"explanation":"correction expliquée brièvement","hint":"indice sans révéler la réponse","difficulty":1}]}
-Utilise une difficulté entière de 1 à 5. N'invente aucune information absente du cours.
+Utilise une difficulté entière de 1 à 5. N'invente aucune information absente du cours.${docRules}
 
-${DIVERSITY_RULES}
+${DIVERSITY_RULES}${pedagogy}
 
 ${source}${focusBlock}`;
   const parseQuestions = (raw) => {
@@ -987,12 +1088,12 @@ ${source}${focusBlock}`;
       .filter(Boolean);
     return questions.length ? questions : null;
   };
-  let questions = parseQuestions(await ai(env, prompt, 8000));
+  let questions = parseQuestions(await ai(env, prompt, wantDocument ? 11000 : 8000));
   if (!questions) throw new Error("L’IA n’a pas généré d’exercices valides");
 
   // Homogeneous output → one corrective retry, keep the more varied result.
   if (tooHomogeneous(questions, (q) => q?.format)) {
-    const retry = parseQuestions(await ai(env, `${prompt}\n\nREMINDER: ta première version utilisait trop peu de formats différents. Tu DOIS utiliser au moins 4 formats différents et aucun format ne doit dépasser ~30 % des questions.`, 8000));
+    const retry = parseQuestions(await ai(env, `${prompt}\n\nREMINDER: ta première version utilisait trop peu de formats différents. Tu DOIS utiliser au moins 4 formats différents et aucun format ne doit dépasser ~30 % des questions.`, wantDocument ? 11000 : 8000));
     if (retry && moreVaried(retry, questions, (q) => q?.format)) questions = retry;
   }
   return questions;
@@ -1769,7 +1870,13 @@ const DIVERSITY_RULES = `CRITICAL — FORMAT VARIETY (mandatory):
 - No single format may represent more than ~30% of the items.
 - Prefer INTERACTIVE formats (SingleChoice, MultipleChoice, TrueFalse, FillBlanks, MatchingPairs, DragSort/OrderingExercise, CategorySort, TableCompletion, TimelineBuilder, ErrorCorrection, DiagramBuilder) over free-text inputs.
 - LongTextInput/ShortTextInput/RichText are allowed only when a written answer is truly required — never as the default.
-- This is NOT a chat: every item is a standalone exercise with a concrete answer, never a conversational exchange.`;
+- This is NOT a chat: every item is a standalone exercise with a concrete answer, never a conversational exchange.
+
+VARIETY & ADAPTATION (mandatory):
+- Every question must test a DIFFERENT notion or angle — never two questions on the same point, even reworded.
+- Vary the QUESTION TYPES too (definition, application, comparison, exception/piège, calculation, ordering, error-spotting…), not just the display format.
+- When pedagogy context is provided: prioritize the listed LACUNES and ERREURS RÉCURRENTES (turn recurring mistakes into trap questions or reformulations), mirror the teacher's usual question styles and the precision/vocabulary she expects in answers, and NEVER reuse a question listed under "QUESTIONS DÉJÀ POSÉES".
+- Expected answers must be as precise as the teacher's grading would require — exact terms, units, required detail level.`;
 
 async function activities(env, body) {
   const ch = await getChapter(env, body?.lesson_id);
@@ -1793,7 +1900,15 @@ async function activities(env, body) {
     : "";
 
   const count = Math.min(Math.max(Number(body?.count) || 8, 4), 20);
-  const prompt = `You are an expert pedagogy engine. From the course material below, design ${count} learning activities that test understanding progressively (easy → hard), using VARIED component types chosen for each section's content.${focusRules}
+  // Occasional plausible-document block (same idea as generateExerciseQuestions):
+  // invent ONE realistic French document tied to the chapter, then 2-3
+  // activities of document comprehension on it.
+  const wantDocument = count >= 6 && Math.random() < 0.4;
+  const docRules = wantDocument
+    ? `\n- PLAUSIBLE DOCUMENT (mandatory): invent ONE realistic, credible French document related to the chapter (poster, announcement, menu, schedule, news article, advert, form, message, program, results table, recipe, administrative text…). It MUST contain precise exploitable information (dates, prices, times, names, figures, conditions, exceptions). Write it in markdown (~1200-2000 chars) and EMBED it in full inside the "instruction" (or "payload") of EACH of the 2-3 document-comprehension activities — every activity is shown alone, so it must be self-contained. Vary the angles: information spotting, inference, calculation from the data, vocabulary, author intent, comparing options. Prefer INTERACTIVE components for these (SingleChoice, MultipleChoice, TrueFalse, FillBlanks, TableCompletion…) and make "answer" cite the exact document information.`
+    : "";
+  const pedagogy = await pedagogyContext(env, ch);
+  const prompt = `You are an expert pedagogy engine. From the course material below, design ${count} learning activities that test understanding progressively (easy → hard), using VARIED component types chosen for each section's content.${focusRules}${docRules}
 
 ${ACTIVITY_SPEC}
 
@@ -1804,7 +1919,7 @@ Rules:
 - Every activity must be answerable from the course content; answers must be exact and unambiguous.
 - JSON only.
 
-${DIVERSITY_RULES}`;
+${DIVERSITY_RULES}${pedagogy}`;
 
   const parseList = (raw) => {
     const parsed = extractJSON(raw);
@@ -1819,12 +1934,12 @@ ${DIVERSITY_RULES}`;
     return list;
   };
 
-  let list = parseList(await ai(env, `${prompt}\n\n=== COURSE ===\n${source}${focusBlock}`, 8000));
+  let list = parseList(await ai(env, `${prompt}\n\n=== COURSE ===\n${source}${focusBlock}`, wantDocument ? 11000 : 8000));
   if (!list) throw new Error("AI did not return valid activities");
 
   // Homogeneous output → one corrective retry, keep the more varied result.
   if (tooHomogeneous(list, (a) => a?.component)) {
-    const retry = parseList(await ai(env, `${prompt}\n\n=== COURSE ===\n${source}${focusBlock}\n\nREMINDER: your previous draft used too few distinct components. You MUST use at least 4 different components and no component may exceed ~30% of the set.`, 8000));
+    const retry = parseList(await ai(env, `${prompt}\n\n=== COURSE ===\n${source}${focusBlock}\n\nREMINDER: your previous draft used too few distinct components. You MUST use at least 4 different components and no component may exceed ~30% of the set.`, wantDocument ? 11000 : 8000));
     if (retry?.length && moreVaried(retry, list, (a) => a?.component)) list = retry;
   }
 
@@ -2219,6 +2334,18 @@ async function learn(env, body) {
       .map(([n, v]) => `- ${n} (${v.score}%)`);
     if (weak.length) masteryBlock = `\n=== WEAK NOTIONS (prioritize these) ===\n${weak.join("\n")}`;
   } catch {}
+  // Recurring errors from the chapter journal — the tutor works them in as
+  // trap questions / reformulations instead of repeating the same drills.
+  try {
+    const log = typeof ch.error_log === "string" ? JSON.parse(ch.error_log || "{}") : (ch.error_log || {});
+    const errs = (Array.isArray(log?.errors) ? log.errors : [])
+      .slice()
+      .sort((a: any, b: any) => (b?.count || 0) - (a?.count || 0))
+      .slice(0, 6);
+    if (errs.length) {
+      masteryBlock += `\n=== RECURRING ERRORS (weave in as trap questions / reformulations) ===\n${errs.map((e: any) => `- ${e?.notion || "?"} : ${String(e?.expected || e?.question || "").slice(0, 120)}${e?.count > 1 ? ` (×${e.count})` : ""}`).join("\n")}`;
+    }
+  } catch {}
 
   if (isGenerator) {
     const base = LEARN_GEN_PROMPTS[method] || spec?.replace(/^GENERATOR\|/, "");
@@ -2226,7 +2353,7 @@ async function learn(env, body) {
     const prompt = `${base}
 ${header}
 
-${courseBlock}
+${courseBlock}${masteryBlock}
 
 Respond in French, markdown allowed.`;
     const material = (await ai(env, prompt, 3500)).trim();
@@ -2597,7 +2724,7 @@ ${question}`;
   return { answer: String(answer || "").trim(), scope };
 }
 
-export async function LearningFunction(env, subpath, method, body) {
+export async function LearningFunction(env, subpath, method, body, sessionPayload = null) {
   const action = String(subpath || "").replace(/^\/+|\/+$/g, "") || "";
   const needsAI = [
     "course-plan", "course-section", "flashcards", "synthesis", "activities",
@@ -2612,7 +2739,7 @@ export async function LearningFunction(env, subpath, method, body) {
 
   const providers = new Set<string>();
   const result = await aiProviders.run(providers, () => aiRequestCtx.run(
-    { action, body: body || {}, ctxPromise: null },
+    { action, body: body || {}, ctxPromise: null, userId: sessionPayload?.sub ?? sessionPayload?.email ?? null },
     async () => {
     switch (action) {
       case "course-plan": return await coursePlan(env, body);

@@ -6,6 +6,9 @@
 //           raw_recorded_lessons, flashcards, tests, tests_results,
 //           linked_files/quizlets/websites, is_method, is_yearly,
 //           methods, tests_date, comments, ai_comments
+// trash_chapters: chapters mirror + trashed_at — deleted chapters are moved
+//           here (like tasks → trash_tasks) and auto-purged after 30 days
+//           by crons-client-worker.
 
 const SUBJECT_DEFAULTS = { methods: "[]" };
 const CHAPTER_DEFAULTS = { is_method: 0, is_yearly: 0, lesson_scope: "chapter" };
@@ -194,6 +197,101 @@ async function nextId(db, table, idCol) {
   return Number(row?.id) || 1;
 }
 
+// lesson_id must stay unique across chapters AND trash_chapters — a trashed
+// id re-issued to a new chapter would collide on restore.
+async function nextChapterId(db) {
+  let max = 0;
+  for (const table of ["chapters", "trash_chapters"]) {
+    try {
+      const row = await db.prepare(`SELECT COALESCE(MAX(lesson_id), 0) AS m FROM ${table}`).first();
+      max = Math.max(max, Number(row?.m) || 0);
+    } catch { /* table may not exist yet */ }
+  }
+  return max + 1;
+}
+
+// ---------- chapters trash ----------
+
+const TRASH_CHAPTER_COLUMNS = `
+  lesson_id INTEGER NOT NULL,
+  lesson_name TEXT NOT NULL,
+  lesson_description TEXT,
+  parents_lessons_id TEXT,
+  childs_lessons_id TEXT,
+  subject_id INTEGER NOT NULL,
+  ai_comments TEXT,
+  comments TEXT,
+  tests_date TEXT,
+  body TEXT,
+  raw_lessons TEXT,
+  raw_recorded_lessons TEXT,
+  flashcards TEXT,
+  tests TEXT,
+  tests_results TEXT,
+  linked_files TEXT,
+  linked_quizlets TEXT,
+  linked_websites TEXT,
+  is_method INTEGER,
+  is_yearly INTEGER,
+  methods TEXT,
+  session_date TEXT,
+  awaiting_evaluation INTEGER,
+  review_plan TEXT,
+  teacher_notes TEXT,
+  attachements_id TEXT,
+  mastery TEXT,
+  gaps TEXT,
+  diagram TEXT,
+  mind_card TEXT,
+  error_log TEXT,
+  definitions TEXT,
+  key_concepts TEXT,
+  translations TEXT,
+  lesson_scope TEXT,
+  evaluations TEXT,
+  is_book INTEGER,
+  trashed_at TEXT
+`;
+
+let trashChapterReady = false;
+async function ensureTrashChapterTable(db) {
+  if (trashChapterReady) return;
+  await db.prepare(`CREATE TABLE IF NOT EXISTS trash_chapters (${TRASH_CHAPTER_COLUMNS})`).run();
+  // Mirror the lazy chapter columns so older trash_chapters rows keep every
+  // field on restore.
+  try {
+    const { results } = await db.prepare("PRAGMA table_info(trash_chapters)").all();
+    const existing = new Set((results || []).map((r) => r.name));
+    for (const [name, decl] of CHAPTER_EXTRA_COLUMNS) {
+      if (!existing.has(name)) {
+        await db.prepare(`ALTER TABLE trash_chapters ADD COLUMN ${name} ${decl}`).run();
+      }
+    }
+  } catch { /* trash_chapters may not exist yet */ }
+  trashChapterReady = true;
+}
+
+// Moves a chapter row between chapters ↔ trash_chapters, keeping every
+// column the target table has (objects are JSON-stringified like pickFields).
+async function moveChapterRow(db, fromTable, toTable, lessonId, extraFields = {}) {
+  const row = await db.prepare(`SELECT * FROM ${fromTable} WHERE lesson_id = ?`).bind(Number(lessonId)).first();
+  if (!row) throw new Error(`Chapter ${lessonId} not found in ${fromTable}`);
+  const { results } = await db.prepare(`PRAGMA table_info(${toTable})`).all();
+  const cols = new Set((results || []).map((r) => r.name));
+  const fields: any = {};
+  for (const [k, v] of Object.entries({ ...row, ...extraFields })) {
+    if (cols.has(k) && v !== undefined) {
+      fields[k] = (v !== null && typeof v === "object") ? JSON.stringify(v) : v;
+    }
+  }
+  const keys = Object.keys(fields);
+  if (!keys.length) throw new Error("No writable fields to move");
+  await db.prepare(`INSERT INTO ${toTable} (${keys.join(", ")}) VALUES (${keys.map(() => "?").join(", ")})`)
+    .bind(...keys.map((k) => fields[k])).run();
+  await db.prepare(`DELETE FROM ${fromTable} WHERE lesson_id = ?`).bind(Number(lessonId)).run();
+  return fields;
+}
+
 async function insertRow(db, table, idCol, fields, defaults = {}) {
   const cols = await tableColumns(db, table);
   const clean = pickFields({ ...defaults, ...fields }, cols);
@@ -223,7 +321,9 @@ export async function SubjectsFunction(env, subpath, method, body) {
         chapters = (await db.prepare("SELECT * FROM chapters ORDER BY subject_id, lesson_id").all()).results || [];
       }
       await normalizeChapterLearningData(db, chapters);
-      return { subjects, chapters };
+      await ensureTrashChapterTable(db);
+      const trashChapters = (await db.prepare("SELECT * FROM trash_chapters ORDER BY trashed_at DESC, lesson_id DESC").all()).results || [];
+      return { subjects, chapters, trash_chapters: trashChapters };
     }
 
     case "create-subject": {
@@ -248,14 +348,20 @@ export async function SubjectsFunction(env, subpath, method, body) {
     }
 
     case "delete-subject": {
-      // Chapters keep their subject_id reference; delete them too for coherence.
-      await db.prepare("DELETE FROM chapters WHERE subject_id = ?").bind(Number(body?.subject_id)).run();
+      // Chapters are moved to the trash (restorable) instead of hard-deleted.
+      await ensureTrashChapterTable(db);
+      const { results: subjectChapters } = await db.prepare("SELECT lesson_id FROM chapters WHERE subject_id = ?")
+        .bind(Number(body?.subject_id)).all();
+      for (const c of subjectChapters || []) {
+        await moveChapterRow(db, "chapters", "trash_chapters", c.lesson_id, { trashed_at: new Date().toISOString() })
+          .catch(() => {});
+      }
       await db.prepare("DELETE FROM subjects WHERE subject_id = ?").bind(Number(body?.subject_id)).run();
-      return { deleted: true, subject_id: Number(body?.subject_id) };
+      return { deleted: true, subject_id: Number(body?.subject_id), chapters_trashed: (subjectChapters || []).length };
     }
 
     case "create-chapter": {
-      const id = await nextId(db, "chapters", "lesson_id");
+      const id = await nextChapterId(db);
       const fields = { ...(body?.fields || body || {}) };
       delete fields.lesson_id;
       if (fields.subject_id === undefined || fields.subject_id === null || fields.subject_id === "") {
@@ -317,8 +423,25 @@ export async function SubjectsFunction(env, subpath, method, body) {
     }
 
     case "delete-chapter": {
-      await db.prepare("DELETE FROM chapters WHERE lesson_id = ?").bind(Number(body?.lesson_id)).run();
-      return { deleted: true, lesson_id: Number(body?.lesson_id) };
+      // Soft delete — the chapter moves to trash_chapters (restorable for
+      // 30 days, then purged by the daily cron).
+      await ensureTrashChapterTable(db);
+      const moved = await moveChapterRow(db, "chapters", "trash_chapters", body?.lesson_id, {
+        trashed_at: new Date().toISOString(),
+      });
+      return { deleted: true, to: "trash_chapters", lesson_id: Number(body?.lesson_id), chapter: moved };
+    }
+
+    case "restore-chapter": {
+      await ensureTrashChapterTable(db);
+      const moved = await moveChapterRow(db, "trash_chapters", "chapters", body?.lesson_id);
+      return { restored: true, from: "trash_chapters", lesson_id: Number(body?.lesson_id), chapter: moved };
+    }
+
+    case "purge-chapter": {
+      await ensureTrashChapterTable(db);
+      await db.prepare("DELETE FROM trash_chapters WHERE lesson_id = ?").bind(Number(body?.lesson_id)).run();
+      return { purged: true, lesson_id: Number(body?.lesson_id) };
     }
 
     default:
