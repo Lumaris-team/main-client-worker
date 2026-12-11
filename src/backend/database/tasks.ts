@@ -375,7 +375,11 @@ export async function TasksFunction(env, subpath, method, body, session) {
         const today = clientToday(body);
         let target = typeof body?.date === "string" && /^\d{4}-\d{2}-\d{2}/.test(body.date)
           ? body.date.slice(0, 10) : null;
-        const pending = nextPendingDate(row, done, today);
+        // Pending floor = earliest of client-today and the UTC floor used for
+        // stored next_date — lets an overdue occurrence (next_date = UTC
+        // yesterday) be checked off in order instead of being skipped forever.
+        const pendingFloor = [today, floorKeyUTC()].sort()[0];
+        const pending = nextPendingDate(row, done, pendingFloor);
         if (!target) {
           if (!pending) throw new Error("Aucune occurrence à venir");
           target = pending;
