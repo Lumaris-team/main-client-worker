@@ -283,9 +283,12 @@ async function coursePlan(env, body) {
   // Optional "notions importantes" flagged by the user at build time.
   const keyConcepts = (Array.isArray(body?.key_concepts) ? body.key_concepts : String(body?.key_concepts || "").split(/[\n;,]+/))
     .map((s) => String(s || "").trim()).filter(Boolean).slice(0, 40);
+  // Free-form remark for a full regeneration ("refais le cours en…", "ajoute…").
+  const instructions = String(body?.instructions || "").trim().slice(0, 2000);
 
   const prompt = `You are an expert curriculum designer. ${subjCtx ? subjCtx + "\n" : ""}Below is the RAW source material for a school chapter (it may be messy OCR/notes — extract ALL information, miss nothing important).
 ${keyConcepts.length ? `\nThe teacher flagged these KEY CONCEPTS as especially important — every one MUST be explicitly covered by dedicated sections or key points:\n${keyConcepts.map((c) => `- ${c}`).join("\n")}\n` : ""}
+${instructions ? `\nThe student requests this change for the regenerated course — shape the outline around it (dedicate sections or key points to it when relevant):\n« ${instructions} »\n` : ""}
 Produce a detailed course outline as STRICT JSON only (no markdown, no commentary):
 {"title": "<chapter title>", "sections": [{"title": "...", "goal": "what this section teaches", "key_points": ["...", "..."]}]}
 
@@ -306,6 +309,7 @@ Rules:
     done: sections.map(() => false),
     source_len: source.length,
     key_concepts: keyConcepts,
+    instructions: instructions || "",
     // User checkbox: may the AI build animated diagrams? The mind map is
     // ALWAYS built — only the schema is opt-in/out.
     with_diagram: body?.with_diagram !== false,
@@ -366,11 +370,13 @@ async function courseSection(env, body) {
   const excerpt = truncate(sliceForSection(source, i, sections.length), 30000);
   const prev = i > 0 ? sections[i - 1].title : "";
   const keyConcepts = Array.isArray(payload.key_concepts) ? payload.key_concepts : [];
+  const instructions = String(payload.instructions || "").trim();
 
   const prompt = `You are writing a complete, exhaustive school course in markdown. ${subjCtx ? subjCtx + "\n" : ""}This is section ${i + 1}/${sections.length}: "${sections[i].title}".
 Goal: ${sections[i].goal || "cover the topic thoroughly"}.
 Key points to cover: ${(sections[i].key_points || []).join("; ") || "all relevant content"}.
 ${keyConcepts.length ? `Priority concepts the teacher flagged — each must be explicitly taught in this course: ${keyConcepts.join("; ")}.` : ""}
+${instructions ? `The student's remark for this regeneration — apply it in this section where relevant: « ${instructions} »` : ""}
 ${prev ? `Previous section was: "${prev}" — continue coherently without repeating it.` : "This is the opening section — include a short intro and learning objectives."}
 
 ABSOLUTE RULES:
@@ -2586,7 +2592,14 @@ ${clip(ch.teacher_notes, 4000) || "(none)"}`;
     fields.body = serializeCourseDays({ ...courseDays, [courseDate]: changes.body }, courseDate);
     applied.push("body");
   }
-  if (allowRaw && typeof changes.raw_lessons === "string" && changes.raw_lessons.trim()) { fields.raw_lessons = changes.raw_lessons; applied.push("raw_lessons"); }
+  // Write the edited raw text back to whichever field actually holds the
+  // imported content (raw_lessons vs raw_recorded_lessons).
+  if (allowRaw && typeof changes.raw_lessons === "string" && changes.raw_lessons.trim()) {
+    const rawField = String(ch.raw_lessons || "").trim() ? "raw_lessons"
+      : String(ch.raw_recorded_lessons || "").trim() ? "raw_recorded_lessons" : "raw_lessons";
+    fields[rawField] = changes.raw_lessons;
+    applied.push(rawField);
+  }
   if (Object.keys(fields).length) await updateChapter(env, body.lesson_id, fields);
 
   // Flashcards: any course change (add / remove / edit) triggers an
@@ -2594,7 +2607,7 @@ ${clip(ch.teacher_notes, 4000) || "(none)"}`;
   // impacted by the change; existing cards keep their review schedule.
   let flashcardsResult = "not_requested";
   if (allowFlash) {
-    const courseChanged = !!(fields.body || fields.raw_lessons);
+    const courseChanged = !!(fields.body || fields.raw_lessons || fields.raw_recorded_lessons);
     const wantsUpdate = changes.flashcards?.update === true || changes.flashcards?.update === "true";
     if (courseChanged || wantsUpdate) {
       try {
