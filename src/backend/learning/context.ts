@@ -22,7 +22,7 @@ export const aiRequestCtx = new AsyncLocalStorage();
 // — searching the index there would only add noise and latency. Same for
 // course import cleaning (clean-lesson) and the post-course visuals/lexicon
 // (their prompts already embed the full course). The section assistant
-// builds its own scoped D1 context — never AI Search.
+// builds its own all-instances AI Search context.
 const SKIP_ACTIONS = new Set([
   "course-plan", "course-section", "edit-course",
   "clean-lesson", "chapter-visuals", "chapter-definitions", "assistant",
@@ -109,7 +109,7 @@ function filtersFor(instance, { lessonId, subjectId, chapterId }): any {
   return subjectId ? null : null;
 }
 
-async function searchInstances(env, { query, lessonId, subjectId, chapterId }) {
+export async function searchInstances(env, { query, lessonId, subjectId, chapterId }) {
   const settled = await Promise.allSettled(INSTANCES.map(async (instance) => {
     const filters = filtersFor(instance, { lessonId, subjectId, chapterId });
     const res = await aiSearch(env, { instance, query, filters, topK: 6, threshold: 0.35 });
