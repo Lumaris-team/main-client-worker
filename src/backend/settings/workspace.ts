@@ -1,6 +1,6 @@
 // Workspace preferences — generic per-user key/value store backed by the
 // `workspace_prefs` table in the settings D1 (same idea as the
-// personalization/securities tables: setting + default + active, never a
+// `customization`/`securities` tables: setting + default + active, never a
 // fixed column per preference).
 //
 // GET  /api/settings/workspace          → { prefs: { <setting>: {value, default_value, active} } }

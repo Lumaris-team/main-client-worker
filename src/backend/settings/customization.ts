@@ -1,68 +1,101 @@
+// Customization — préférences d'apparence GLOBALES, stockées dans la
+// table `customization` de la D1 settings : une ligne par préférence
+// (setting en PK), colonnes du schéma « personalization »
+// (default_light + default_dark + preferences + older_choice + active).
+//
+// GET  /api/settings/customization → { settings: { <key>: { value,
+//        default_light, default_dark, older_choice } } }
+// POST /api/settings/customization → { settings: { <key>: <value> } }
+//        Chaque écriture conserve l'ancienne valeur dans older_choice
+//        (permet au frontend de proposer « revenir en arrière »).
+
+// Registre des préférences connues : clé → défauts usine par mode.
+// `active` = valeur courante ; default_light/default_dark = valeurs d'usine
+// selon le thème (utilisées par le reset et le changement de mode).
+const SETTING_DEFAULTS = {
+  theme_mode:            { light: "light", dark: "dark" },
+  background_type:       { light: "gradient", dark: "gradient" },
+  gradient_style:        { light: "linear", dark: "linear" },
+  gradient_orientation:  { light: "135deg", dark: "135deg" },
+  color1:                { light: "#FFF4F8", dark: "#1C1C20" },
+  color2:                { light: "#7B3FE4", dark: "#2548D8" },
+  color3:                { light: "#FF8FCF", dark: "#FF8A1F" },
+  solid_color:           { light: "#f8fafc", dark: "#08100f" },
+  font_family:           { light: "Inter, ui-sans-serif, system-ui, sans-serif", dark: "Inter, ui-sans-serif, system-ui, sans-serif" },
+  font_weight:           { light: "500", dark: "500" },
+  font_size:             { light: "16", dark: "16" },
+};
+
+// Défaut « actif » quand l'utilisateur n'a encore aucune ligne : le thème
+// sombre historique, sinon les valeurs light.
+const FALLBACK_ACTIVE = { theme_mode: "dark" };
+
+// Anciens noms de colonnes (avant la migration clé/valeur) → nouvelles clés.
+const LEGACY_KEYS = {
+  background_type: "background_type",
+  background_gradient_style: "gradient_style",
+  background_gradient_orientation: "gradient_orientation",
+  background_color_1: "color1",
+  background_color_2: "color2",
+  background_color_3: "color3",
+  background_solid_color: "solid_color",
+  background_font_family: "font_family",
+  background_font_weight: "font_weight",
+  background_font_size: "font_size",
+};
+
+const SETTING_RE = /^[a-z0-9_]{1,60}$/;
+
 function normalizePath(path) {
   return path.replace(/^\/+/, "");
 }
 
+function defaultFor(key, mode) {
+  return SETTING_DEFAULTS[key]?.[mode] ?? null;
+}
+
+function fallbackActive(key) {
+  return FALLBACK_ACTIVE[key] ?? defaultFor(key, "dark") ?? defaultFor(key, "light");
+}
+
 export async function CustomizationFunction(env, path, method, body, sessionPayload) {
   const subpath = normalizePath(path || "");
-  const userId = sessionPayload?.sub ?? sessionPayload?.email ?? "anonymous";
 
   if (subpath && subpath !== "/") {
     return { error: "unknown_settings_route" };
   }
 
   if (method === "GET") {
-    return await getCustomizationSettings(env, userId);
+    return await getCustomizationSettings(env);
   }
 
   if (method === "POST" || method === "PUT" || method === "PATCH") {
     const settings = body?.settings ?? body;
-    return await setCustomizationSettings(env, userId, settings);
+    return await setCustomizationSettings(env, settings);
   }
 
   return { error: "method_not_allowed" };
 }
 
-async function getCustomizationSettings(env, userId) {
+async function getCustomizationSettings(env) {
   try {
     const db = env.settings;
-    
-    // Get user's customization settings
-    const result = await db.prepare(
-      "SELECT * FROM customization WHERE user_id = ?"
-    ).bind(userId).first();
-    
-    if (!result) {
-      // Return default settings if none exist
-      return {
-        settings: {
-          background_type: "gradient",
-          background_gradient_style: "linear",
-          background_gradient_orientation: "135deg",
-          background_color_1: "#0b3f91",
-          background_color_2: "#1c8cff",
-          background_color_3: "#8b5cf6",
-          background_solid_color: "#08100f",
-          background_font_family: "Inter, ui-sans-serif, system-ui, sans-serif",
-          background_font_weight: "500",
-          background_font_size: 16,
-        }
+    const { results } = await db.prepare(
+      "SELECT setting, default_light, default_dark, preferences, older_choice, active FROM customization"
+    ).all();
+
+    const rows = new Map((results || []).map((r) => [r.setting, r]));
+    const settings = {};
+    for (const key of Object.keys(SETTING_DEFAULTS)) {
+      const row = rows.get(key) as any;
+      settings[key] = {
+        value: row?.active ?? fallbackActive(key),
+        default_light: row?.default_light ?? defaultFor(key, "light"),
+        default_dark: row?.default_dark ?? defaultFor(key, "dark"),
+        older_choice: row?.older_choice ?? null,
+        preferences: row?.preferences ?? null,
       };
     }
-    
-    // Convert database row to settings object
-    const settings = {
-      background_type: result.background_type || "gradient",
-      background_gradient_style: result.background_gradient_style || "linear",
-      background_gradient_orientation: result.background_gradient_orientation || "135deg",
-      background_color_1: result.background_color_1 || "#0b3f91",
-      background_color_2: result.background_color_2 || "#1c8cff",
-      background_color_3: result.background_color_3 || "#8b5cf6",
-      background_solid_color: result.background_solid_color || "#08100f",
-      background_font_family: result.background_font_family || "Inter, ui-sans-serif, system-ui, sans-serif",
-      background_font_weight: result.background_font_weight || "500",
-      background_font_size: result.background_font_size || 16,
-    };
-    
     return { settings };
   } catch (error) {
     console.error("Error fetching customization settings:", error);
@@ -70,99 +103,45 @@ async function getCustomizationSettings(env, userId) {
   }
 }
 
-async function setCustomizationSettings(env, userId, settings) {
+async function setCustomizationSettings(env, settings) {
   try {
     const db = env.settings;
-    
-    // Normalize settings
-    const normalizedSettings = {
-      background_type: settings.background_type || "gradient",
-      background_gradient_style: settings.background_gradient_style || "linear",
-      background_gradient_orientation: settings.background_gradient_orientation || "135deg",
-      background_color_1: settings.background_color_1 || "#0b3f91",
-      background_color_2: settings.background_color_2 || "#1c8cff",
-      background_color_3: settings.background_color_3 || "#8b5cf6",
-      background_solid_color: settings.background_solid_color || "#08100f",
-      background_font_family: settings.background_font_family || "Inter, ui-sans-serif, system-ui, sans-serif",
-      background_font_weight: settings.background_font_weight || "500",
-      background_font_size: settings.background_font_size || 16,
-    };
-    
-    // Check if user already has settings
-    const existing = await db.prepare(
-      "SELECT user_id FROM customization WHERE user_id = ?"
-    ).bind(userId).first();
-    
-    if (existing) {
-      // Update existing settings
-      const result = await db.prepare(`
-        UPDATE customization 
-        SET background_type = ?,
-            background_gradient_style = ?,
-            background_gradient_orientation = ?,
-            background_color_1 = ?,
-            background_color_2 = ?,
-            background_color_3 = ?,
-            background_solid_color = ?,
-            background_font_family = ?,
-            background_font_weight = ?,
-            background_font_size = ?,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE user_id = ?
-      `).bind(
-        normalizedSettings.background_type,
-        normalizedSettings.background_gradient_style,
-        normalizedSettings.background_gradient_orientation,
-        normalizedSettings.background_color_1,
-        normalizedSettings.background_color_2,
-        normalizedSettings.background_color_3,
-        normalizedSettings.background_solid_color,
-        normalizedSettings.background_font_family,
-        normalizedSettings.background_font_weight,
-        normalizedSettings.background_font_size,
-        userId
-      ).run();
-      
-      console.log("Update result:", result);
-    } else {
-      // Insert new settings
-      const result = await db.prepare(`
-        INSERT INTO customization (
-          user_id,
-          background_type,
-          background_gradient_style,
-          background_gradient_orientation,
-          background_color_1,
-          background_color_2,
-          background_color_3,
-          background_solid_color,
-          background_font_family,
-          background_font_weight,
-          background_font_size,
-          created_at,
-          updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-      `).bind(
-        userId,
-        normalizedSettings.background_type,
-        normalizedSettings.background_gradient_style,
-        normalizedSettings.background_gradient_orientation,
-        normalizedSettings.background_color_1,
-        normalizedSettings.background_color_2,
-        normalizedSettings.background_color_3,
-        normalizedSettings.background_solid_color,
-        normalizedSettings.background_font_family,
-        normalizedSettings.background_font_weight,
-        normalizedSettings.background_font_size
-      ).run();
-      
-      console.log("Insert result:", result);
+    if (!settings || typeof settings !== "object") return { error: "invalid_settings" };
+
+    // Accepte la map plate {clé: valeur} et les anciens noms de colonnes.
+    const entries = [];
+    for (const [rawKey, rawValue] of Object.entries(settings)) {
+      const key = LEGACY_KEYS[rawKey] || rawKey;
+      if (!SETTING_DEFAULTS[key] || !SETTING_RE.test(key)) continue;
+      if (rawValue === undefined || rawValue === null) continue;
+      entries.push([key, String(rawValue)]);
     }
-    
-    return { settings: normalizedSettings };
+    if (!entries.length) return { error: "no_valid_settings" };
+
+    const saved = {};
+    for (const [key, value] of entries) {
+      // Valeur précédente → older_choice (undo côté frontend).
+      const prev = await db.prepare(
+        "SELECT active FROM customization WHERE setting = ?"
+      ).bind(key).first();
+      const older = prev?.active && prev.active !== value ? prev.active : null;
+
+      await db.prepare(
+        `INSERT INTO customization (setting, default_light, default_dark, active, older_choice, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+         ON CONFLICT(setting) DO UPDATE SET
+           active = excluded.active,
+           older_choice = COALESCE(excluded.older_choice, customization.older_choice),
+           default_light = COALESCE(customization.default_light, excluded.default_light),
+           default_dark = COALESCE(customization.default_dark, excluded.default_dark),
+           updated_at = CURRENT_TIMESTAMP`
+      ).bind(key, defaultFor(key, "light"), defaultFor(key, "dark"), value, older).run();
+      saved[key] = value;
+    }
+
+    return { settings: saved };
   } catch (error) {
     console.error("Error saving customization settings:", error);
-    console.error("Error details:", error.message);
     return { error: "failed_to_save_settings" };
   }
 }

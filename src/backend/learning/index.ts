@@ -285,6 +285,10 @@ async function coursePlan(env, body) {
     .map((s) => String(s || "").trim()).filter(Boolean).slice(0, 40);
   // Free-form remark for a full regeneration ("refais le cours en…", "ajoute…").
   const instructions = String(body?.instructions || "").trim().slice(0, 2000);
+  // Full regeneration: the existing course is replaced section by section and
+  // the previous body is archived in the job payload (restorable via
+  // course-restore) instead of being appended to.
+  const regenerate = body?.regenerate === true;
 
   const prompt = `You are an expert curriculum designer. ${subjCtx ? subjCtx + "\n" : ""}Below is the RAW source material for a school chapter (it may be messy OCR/notes — extract ALL information, miss nothing important).
 ${keyConcepts.length ? `\nThe teacher flagged these KEY CONCEPTS as especially important — every one MUST be explicitly covered by dedicated sections or key points:\n${keyConcepts.map((c) => `- ${c}`).join("\n")}\n` : ""}
@@ -295,6 +299,7 @@ Produce a detailed course outline as STRICT JSON only (no markdown, no commentar
 Rules:
 - 6 to 14 sections, ordered pedagogically (foundations → core → applications → synthesis).
 - Each section must cover a distinct part of the source; together they must cover EVERYTHING.
+- LIMIT TO THE SOURCE: invent NO section, example, anecdote or concept that is not in the source material. Structure and titles are yours; the content is not.
 - Respond with the JSON object only.`;
 
   const raw = await ai(env, `${prompt}\n\n=== SOURCE ===\n${source}`, 3000);
@@ -308,6 +313,12 @@ Rules:
     outline: sections,
     done: sections.map(() => false),
     source_len: source.length,
+    // Snapshot of the source at plan time — every section generates from the
+    // SAME excerpt even after a regeneration has cleared the chapter body.
+    source,
+    regenerate,
+    cleared: false,
+    previous_body: regenerate ? String(ch.body || "") : "",
     key_concepts: keyConcepts,
     instructions: instructions || "",
     // User checkbox: may the AI build animated diagrams? The mind map is
@@ -366,7 +377,10 @@ async function courseSection(env, body) {
 
   const ch = await getChapter(env, job.lesson_id);
   const subjCtx = await subjectContextLine(env, ch?.subject_id).catch(() => "");
-  const source = chapterSource(ch);
+  // Prefer the plan-time source snapshot: during a regeneration the chapter
+  // body is cleared section by section, so re-reading it would shrink the
+  // source for later sections.
+  const source = payload.source || chapterSource(ch);
   const excerpt = truncate(sliceForSection(source, i, sections.length), 30000);
   const prev = i > 0 ? sections[i - 1].title : "";
   const keyConcepts = Array.isArray(payload.key_concepts) ? payload.key_concepts : [];
@@ -377,12 +391,14 @@ Goal: ${sections[i].goal || "cover the topic thoroughly"}.
 Key points to cover: ${(sections[i].key_points || []).join("; ") || "all relevant content"}.
 ${keyConcepts.length ? `Priority concepts the teacher flagged — each must be explicitly taught in this course: ${keyConcepts.join("; ")}.` : ""}
 ${instructions ? `The student's remark for this regeneration — apply it in this section where relevant: « ${instructions} »` : ""}
-${prev ? `Previous section was: "${prev}" — continue coherently without repeating it.` : "This is the opening section — include a short intro and learning objectives."}
+${prev ? `Previous section was: "${prev}" — continue coherently without repeating it.` : "This is the opening section."}
 
 ABSOLUTE RULES:
 - Write in the same language as the source material.
+- LIMIT TO THE SOURCE — this is the most important rule: cover ONLY what the source excerpt contains. You MAY restructure, reorder, rephrase and clarify the wording for pedagogy, but every fact, definition, formula, date, name, example and remark MUST come from the source. NEVER invent information, analogies, anecdotes, exercises, questions or objectives that are not in the source.
+- NO REPETITION: never restate the same idea twice in this section, and never re-teach content that belongs to another section — if the excerpt overlaps a neighbouring section, cover only your part.
 - PRESERVE THE SOURCE WORDING: reuse the course's own terms, phrases and sentences wherever possible instead of paraphrasing or rewording. NEVER remove, summarize away or skip any detail present in the source excerpt: definitions, formulas, dates, names, examples, exceptions, remarks.
-- Be thorough and pedagogically structured (explanations, examples, analogies where useful).
+- Be pedagogically structured (clear explanations, the source's own examples).
 - Output ONLY the section content in markdown (start with a ## heading). No preamble.
 
 FORMAT CONTRACT (the frontend renders exactly this — follow it strictly):
@@ -390,8 +406,8 @@ FORMAT CONTRACT (the frontend renders exactly this — follow it strictly):
 - Pipe tables (| col | col | header + |---|---| separator) for comparisons, data tables, formula summaries — never fake tables with spaces.
 - Math: ALWAYS LaTeX — inline \\(...\\) and display \\[...\\] on its own line for EVERY formula or calculation. Never write formulas as plain text (no "E=mc2", no ASCII art). Show calculation steps as numbered lists and put the final result in a :::formule encadré.
 - Encadrés: wrap key content in :::type blocks on their own lines:
-  :::note ... ::: (key fact to retain) · :::important / :::attention (crucial warning) · :::piege (common mistake) · :::exemple (worked example) · :::methode (step-by-step method) · :::formule (key formula) · :::synthetise (section synthesis) · :::question (self-check question)
-  Use at least 2-3 encadrés per section where relevant — definitions to memorize, formulas, method steps, traps, examples.
+  :::note ... ::: (key fact to retain) · :::important / :::attention (crucial warning) · :::piege (common mistake) · :::exemple (worked example) · :::methode (step-by-step method) · :::formule (key formula) · :::synthetise (section synthesis)
+  Use encadrés only where the source supports them — never :::question, never exercises, never corrigés: this is a course, not an assessment.
 - Keep paragraphs short; prefer lists and encadrés over dense walls of text.`;
 
   const content = await ai(env, `${prompt}\n\n=== SOURCE EXCERPT ===\n${excerpt || source}`, 6000);
@@ -401,10 +417,13 @@ FORMAT CONTRACT (the frontend renders exactly this — follow it strictly):
   // the leading heading from the content to avoid a duplicated title.
   const text = content.trim().replace(/^#{1,4}\s+[^\n]*\n+/, "");
   const header = `\n\n## ${sections[i].title}\n\n`;
-  const days = parseCourseDays(ch.body, ch.session_date);
+  // First write of a regeneration wipes every existing course day so the new
+  // course REPLACES the old one instead of being appended to it.
+  const days = payload.regenerate && !payload.cleared ? {} : parseCourseDays(ch.body, ch.session_date);
   const courseDay = courseDayFor(ch);
   days[courseDay] = `${days[courseDay] || ""}${header}${text}\n`;
   await updateChapter(env, job.lesson_id, { body: serializeCourseDays(days, courseDay) });
+  if (payload.regenerate && !payload.cleared) payload.cleared = true;
 
   payload.done[i] = true;
   const allDone = payload.done.every(Boolean);
@@ -624,7 +643,23 @@ async function courseStatus(env, body) {
   let job = jobId ? await getJob(env, jobId) : await latestCourseJob(env, lessonId);
   if (!job) return { job: null };
   const payload = JSON.parse(job.payload || "{}");
-  return { job: { ...job, payload }, progress: progressOf(payload) };
+  // source/previous_body can be tens of KB — keep them server-side only.
+  const { source: _src, previous_body: _prev, ...publicPayload } = payload;
+  return {
+    job: { ...job, payload: publicPayload },
+    progress: progressOf(payload),
+    can_restore: typeof payload.previous_body === "string" && payload.previous_body.trim().length > 0,
+  };
+}
+
+// Restore the course body archived by a regeneration job.
+async function courseRestore(env, body) {
+  const job = body?.job_id ? await getJob(env, body.job_id) : await latestCourseJob(env, body?.lesson_id);
+  const payload = JSON.parse(job?.payload || "{}");
+  const previous = typeof payload.previous_body === "string" ? payload.previous_body : "";
+  if (!job || !previous.trim()) throw new Error("Aucune version précédente du cours à restaurer");
+  await updateChapter(env, job.lesson_id, { body: previous });
+  return { restored: true };
 }
 
 async function flashcards(env, body) {
@@ -1675,9 +1710,10 @@ Pour chaque exercice, choisis le "format" d'affichage le plus adapté à la noti
 ${QUESTION_FORMAT_SPEC}
 
 Réponds uniquement en JSON strict :
-{"summary":"synthèse organisée des notions essentielles","exercises":[{"format":"<format>","question":"...","details":{...},"answer":<réponse attendue>,"hint":"indice facultatif","explanation":"correction expliquée","source_date":"AAAA-MM-JJ","source_lesson_id":1}]}
+{"summary":"synthèse organisée des notions essentielles","difficulties":"markdown : par matière, ce qui ne va pas — pièges fréquents, confusions, erreurs à éviter, points difficiles","exercises":[{"format":"<format>","question":"...","details":{...},"answer":<réponse attendue>,"hint":"indice facultatif","explanation":"correction expliquée","source_date":"AAAA-MM-JJ","source_lesson_id":1}]}
 Règles :
 - Résume toutes les séances et garde les notions, définitions, méthodes, exceptions et formules importantes.
+- "difficulties" est OBLIGATOIRE : un récapitulatif PAR MATIÈRE (utilise le nom de la matière en titre) de ce qui ne va pas — pièges classiques, confusions entre notions, erreurs fréquentes, points difficiles à retenir. Base-toi sur les pièges/remarques/points durs présents dans les cours; si une matière n'a pas de piège explicite, cite ses notions les plus difficiles. Markdown léger (titres ###, listes), sans inventer.
 - Crée 5 à 10 exercices rapides, variés et faisables sans support; couvre toutes les dates et matières présentes.
 - Les réponses doivent être exactes selon les sources; n'invente aucune information.
 - source_date et source_lesson_id doivent correspondre à une séance listée dans le contenu.
@@ -1708,6 +1744,7 @@ Règles :
       lessons: datedEntries,
       undated_count: undatedCount,
       summary: String(parsed.summary).trim(),
+      difficulties: String(parsed.difficulties || "").trim(),
       exercises: normalizedExercises,
     };
   }
@@ -1733,8 +1770,8 @@ Règles :
   const missingEntries = entries.filter((entry) => !coveredSessions.has(`${entry.lesson_id}:${entry.date}`));
 
   const summaryAndCards = missingEntries.length
-    ? `{"summary":"synthèse organisée des notions essentielles","flashcards":[{"source_lesson_id":1,"source_date":"AAAA-MM-JJ","learn":"notion apprise","front":"question","back":"réponse complète","hint":"indice","ai_commentary":"note pédagogique"}]}`
-    : `{"summary":"synthèse organisée des notions essentielles"}`;
+    ? `{"summary":"synthèse organisée des notions essentielles","difficulties":"markdown : par matière, ce qui ne va pas — pièges fréquents, confusions, erreurs à éviter, points difficiles","flashcards":[{"source_lesson_id":1,"source_date":"AAAA-MM-JJ","learn":"notion apprise","front":"question","back":"réponse complète","hint":"indice","ai_commentary":"note pédagogique"}]}`
+    : `{"summary":"synthèse organisée des notions essentielles","difficulties":"markdown : par matière, ce qui ne va pas — pièges fréquents, confusions, erreurs à éviter, points difficiles"}`;
   const missingSessionList = missingEntries.map((entry) =>
     `${entry.date} · ${entry.subject_name} · ${entry.lesson_name} (lesson_id=${entry.lesson_id})`
   ).join("\n");
@@ -1749,6 +1786,7 @@ ${missingSessionList}
 Réponds uniquement en JSON strict avec cette forme : ${summaryAndCards}
 Règles :
 - Le résumé couvre toutes les séances, notions, définitions, méthodes, exceptions et formules importantes. C'est un texte markdown riche : titres, listes, encadrés :::note/:::important/:::piege/:::exemple/:::formule/:::synthetise, tableaux pipe et formules LaTeX \\(...\\)/\\[...\\] quand c'est pertinent.
+- "difficulties" est OBLIGATOIRE : un récapitulatif PAR MATIÈRE (nom de la matière en titre) de ce qui ne va pas — pièges classiques, confusions, erreurs fréquentes, points difficiles. Basé sur les cours uniquement, sans inventer.
 - N'invente aucune information.
 ${cardRules}
 - JSON seulement, sans markdown autour du JSON.`;
@@ -1820,6 +1858,7 @@ ${cardRules}
     lessons: datedEntries,
     undated_count: undatedCount,
     summary: String(parsed.summary).trim(),
+    difficulties: String(parsed.difficulties || "").trim(),
     cards,
   };
 }
@@ -2829,6 +2868,7 @@ export async function LearningFunction(env, subpath, method, body, sessionPayloa
       case "course-plan": return await coursePlan(env, body);
       case "course-section": return await courseSection(env, body);
       case "course-status": return await courseStatus(env, body);
+      case "course-restore": return await courseRestore(env, body);
       case "flashcards": return await flashcards(env, body);
       case "sync-flashcards": return await syncFlashcards(env, body);
       case "review-status": return await reviewStatus(env, body);

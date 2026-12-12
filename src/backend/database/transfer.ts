@@ -81,6 +81,36 @@ async function tableExists(db, table) {
   return !!row;
 }
 
+// Compat : les anciens exports stockaient customization en colonnes fixes
+// (background_type, background_color_1…) — on les éclate en lignes
+// clé/valeur du nouveau schéma (user_id, setting, active…).
+const LEGACY_CUSTOMIZATION_MAP = {
+  background_type: "background_type",
+  background_gradient_style: "gradient_style",
+  background_gradient_orientation: "gradient_orientation",
+  background_color_1: "color1",
+  background_color_2: "color2",
+  background_color_3: "color3",
+  background_solid_color: "solid_color",
+  background_font_family: "font_family",
+  background_font_weight: "font_weight",
+  background_font_size: "font_size",
+};
+
+function expandCustomizationRows(rows) {
+  const out = [];
+  for (const row of rows) {
+    if (!row || typeof row !== "object" || Array.isArray(row)) continue;
+    const isLegacy = Object.keys(LEGACY_CUSTOMIZATION_MAP).some((k) => row[k] !== undefined);
+    if (!isLegacy) { out.push(row); continue; }
+    for (const [col, key] of Object.entries(LEGACY_CUSTOMIZATION_MAP)) {
+      if (row[col] === undefined || row[col] === null) continue;
+      out.push({ setting: key, active: String(row[col]) });
+    }
+  }
+  return out;
+}
+
 function coerceValue(v) {
   if (typeof v === "boolean") return v ? 1 : 0;
   if (v === undefined) return null;
@@ -112,8 +142,11 @@ export async function ImportFunction(env, method, body) {
         if (!pkCols.length) { stats.skipped_tables.push(`${dbName}.${table}: no primary key`); continue; }
 
         // Keep only real columns, coerce booleans, drop fully-empty rows.
+        const sourceRows = (dbName === "settings" && table === "customization")
+          ? expandCustomizationRows(rows)
+          : rows;
         const clean = [];
-        for (const row of rows.slice(0, ROW_LIMIT)) {
+        for (const row of sourceRows.slice(0, ROW_LIMIT)) {
           if (!row || typeof row !== "object" || Array.isArray(row)) continue;
           const fields = {};
           for (const [k, v] of Object.entries(row)) {
