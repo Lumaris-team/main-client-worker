@@ -169,10 +169,13 @@ function extractJSON(text): any {
   return null;
 }
 
-function chapterSource(ch) {
-  const course = Object.entries(parseCourseDays(ch.body, ch.session_date))
-    .map(([day, content]) => `=== COURSE ${day === "legacy" ? "(date inconnue)" : day} ===\n${content}`)
-    .join("\n\n");
+function chapterSource(ch, opts: { includeCourse?: boolean } = {}) {
+  const includeCourse = opts.includeCourse !== false;
+  const course = includeCourse
+    ? Object.entries(parseCourseDays(ch.body, ch.session_date))
+        .map(([day, content]) => `=== COURSE ${day === "legacy" ? "(date inconnue)" : day} ===\n${content}`)
+        .join("\n\n")
+    : "";
   return [
     ch.teacher_notes && `=== TEACHER NOTES (how the teacher tests & her expectations) ===\n${ch.teacher_notes}`,
     ch.raw_lessons && `=== RAW LESSONS ===\n${ch.raw_lessons}`,
@@ -277,7 +280,11 @@ async function coursePlan(env, body) {
   const ch = await getChapter(env, body?.lesson_id);
   if (!ch) throw new Error("Chapter not found");
   const subjCtx = await subjectContextLine(env, ch.subject_id).catch(() => "");
-  const source = truncate(chapterSource(ch), 45000);
+  // Full regeneration: the old generated course is NOT source material —
+  // only the imported content (notes, lessons, recordings) may feed the new
+  // course, otherwise the model just rewrites its own previous additions.
+  const regenerate = body?.regenerate === true;
+  const source = truncate(chapterSource(ch, { includeCourse: !regenerate }), 45000);
   if (!source.trim()) throw new Error("No raw content to generate from — import a lesson first");
 
   // Optional "notions importantes" flagged by the user at build time.
@@ -285,10 +292,6 @@ async function coursePlan(env, body) {
     .map((s) => String(s || "").trim()).filter(Boolean).slice(0, 40);
   // Free-form remark for a full regeneration ("refais le cours en…", "ajoute…").
   const instructions = String(body?.instructions || "").trim().slice(0, 2000);
-  // Full regeneration: the existing course is replaced section by section and
-  // the previous body is archived in the job payload (restorable via
-  // course-restore) instead of being appended to.
-  const regenerate = body?.regenerate === true;
 
   const prompt = `You are an expert curriculum designer. ${subjCtx ? subjCtx + "\n" : ""}Below is the RAW source material for a school chapter (it may be messy OCR/notes — extract ALL information, miss nothing important).
 ${keyConcepts.length ? `\nThe teacher flagged these KEY CONCEPTS as especially important — every one MUST be explicitly covered by dedicated sections or key points:\n${keyConcepts.map((c) => `- ${c}`).join("\n")}\n` : ""}
@@ -298,8 +301,8 @@ Produce a detailed course outline as STRICT JSON only (no markdown, no commentar
 
 Rules:
 - 6 to 14 sections, ordered pedagogically (foundations → core → applications → synthesis).
-- Each section must cover a distinct part of the source; together they must cover EVERYTHING.
-- LIMIT TO THE SOURCE: invent NO section, example, anecdote or concept that is not in the source material. Structure and titles are yours; the content is not.
+- Each section must cover a distinct part of the source; together they must cover EVERYTHING present in it.
+- LIMIT TO THE SOURCE: invent NO section, example, anecdote or concept that is not in the source material. Every section must map to content ACTUALLY present in the source — never plan a section for a topic the source does not cover. Structure and titles are yours; the content is not.
 - Respond with the JSON object only.`;
 
   const raw = await ai(env, `${prompt}\n\n=== SOURCE ===\n${source}`, 3000);
@@ -380,7 +383,11 @@ async function courseSection(env, body) {
   // Prefer the plan-time source snapshot: during a regeneration the chapter
   // body is cleared section by section, so re-reading it would shrink the
   // source for later sections.
-  const source = payload.source || chapterSource(ch);
+  // Regeneration must never see previously generated content — not even in
+  // source snapshots taken before this rule existed: strip the archived
+  // course block (always the last === EXISTING COURSE === section).
+  const rawSource = payload.source || chapterSource(ch, { includeCourse: payload.regenerate !== true });
+  const source = payload.regenerate === true ? rawSource.split("=== EXISTING COURSE ===")[0] : rawSource;
   const excerpt = truncate(sliceForSection(source, i, sections.length), 30000);
   const prev = i > 0 ? sections[i - 1].title : "";
   const keyConcepts = Array.isArray(payload.key_concepts) ? payload.key_concepts : [];
@@ -393,12 +400,14 @@ ${keyConcepts.length ? `Priority concepts the teacher flagged — each must be e
 ${instructions ? `The student's remark for this regeneration — apply it in this section where relevant: « ${instructions} »` : ""}
 ${prev ? `Previous section was: "${prev}" — continue coherently without repeating it.` : "This is the opening section."}
 
-ABSOLUTE RULES:
+ABSOLUTE RULES — STRICT FIDELITY TO THE SOURCE:
 - Write in the same language as the source material.
-- LIMIT TO THE SOURCE — this is the most important rule: cover ONLY what the source excerpt contains. You MAY restructure, reorder, rephrase and clarify the wording for pedagogy, but every fact, definition, formula, date, name, example and remark MUST come from the source. NEVER invent information, analogies, anecdotes, exercises, questions or objectives that are not in the source.
+- OUTPUT = faithful restructuring of the excerpt ONLY. Every fact, definition, formula, date, name, example and remark MUST come from the excerpt. If a piece of information is not literally in the excerpt, it must NOT appear — not even implied, generalized or added "for context".
+- FORBIDDEN additions: introductions, openings, conclusions, recaps ("en résumé", "pour conclure"), transitions ("passons à", "voyons maintenant"), learning objectives, motivational or contextual commentary, rhetorical questions, analogies, anecdotes, exercises, questions and corrigés — unless the excerpt itself contains them.
+- PREFER THE SOURCE'S OWN WORDS: reuse its terms, phrases and sentences verbatim wherever possible. You MAY fix spelling mistakes, typos and garbled OCR/ASR words — correction is allowed ONLY to repair the text, NEVER to add, expand or complete information that is not already there.
 - NO REPETITION: never restate the same idea twice in this section, and never re-teach content that belongs to another section — if the excerpt overlaps a neighbouring section, cover only your part.
-- PRESERVE THE SOURCE WORDING: reuse the course's own terms, phrases and sentences wherever possible instead of paraphrasing or rewording. NEVER remove, summarize away or skip any detail present in the source excerpt: definitions, formulas, dates, names, examples, exceptions, remarks.
-- Be pedagogically structured (clear explanations, the source's own examples).
+- LENGTH IS BOUNDED BY THE EXCERPT: cover everything it contains, nothing more. Do not pad.
+- Be pedagogically structured ONLY through formatting (##/### headings, lists, tables, ::: encadrés, LaTeX) — never through added prose.
 - Output ONLY the section content in markdown (start with a ## heading). No preamble.
 
 FORMAT CONTRACT (the frontend renders exactly this — follow it strictly):
