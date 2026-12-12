@@ -43,7 +43,6 @@ const TABLE_LABELS = {
   files: "Fichiers",
   file_meta: "Méta fichiers",
   customization: "Personnalisation",
-  personalization: "Personnalisation",
   securities: "Sécurité",
   workspace_prefs: "Préférences workspace",
   accounts: "Comptes",
