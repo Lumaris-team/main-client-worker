@@ -6,7 +6,7 @@ import { aiRun, aiTranscribe } from "../ai_client.js";
 import {
   ensureChapterColumns, normalizeFlashcards, parseCourseDays, serializeCourseDays,
 } from "../database/subjects.js";
-import { aiRequestCtx, workspaceContext } from "./context.js";
+import { aiRequestCtx, workspaceContext, searchInstances } from "./context.js";
 
 // Per-request set of AI providers that actually served a call — surfaced to
 // the frontend as `ai_providers` so the UI can show which engine answered.
@@ -2626,9 +2626,12 @@ ${clip(ch.teacher_notes, 4000) || "(none)"}`;
   };
 }
 
-// ---------- section assistant (workspace Q/R, scoped per section) ----------
-// One lightweight endpoint for the four workspace sections — each scope dumps
-// the relevant D1 (never AI Search) so the model answers from real data.
+// ---------- section assistant (workspace Q/R) ----------
+// One lightweight endpoint for the four workspace sections. The context is
+// ALWAYS built via AI Search across every D1-backed instance
+// (lumaris-subjects / lumaris-learning / lumaris-timetable / lumaris-school),
+// unfiltered — the scope only labels where the question was asked. A scoped
+// raw-D1 dump remains as fallback when the search index is empty.
 
 const ASSISTANT_SCOPES = {
   subjects: {
@@ -2661,7 +2664,9 @@ async function dumpRows(db, sql, binds = [], clipEach = 500, maxRows = 60) {
   } catch { return ""; }
 }
 
-async function assistantContext(env, scope, body) {
+// Fallback context — scoped raw D1 dump, used only when AI Search returns
+// nothing (index empty or binding unavailable).
+async function assistantDumpContext(env, scope, body) {
   const parts = [];
   if (scope === "subjects") {
     const subs = await dumpRows(env.subjects_data,
@@ -2697,6 +2702,22 @@ async function assistantContext(env, scope, body) {
   return truncate(parts.filter(Boolean).join("\n\n"), ASSISTANT_MAX_CHARS);
 }
 
+// Primary context — AI Search over ALL D1-backed instances
+// (lumaris-subjects / lumaris-learning / lumaris-timetable / lumaris-school),
+// unfiltered: the assistant always answers from every database, whatever
+// section the question was asked from.
+async function assistantContext(env, scope, body) {
+  const question = String(body?.question || "");
+  const chunks = await searchInstances(env, { query: question, lessonId: null, subjectId: null, chapterId: null }).catch(() => []);
+  if (chunks.length) {
+    const picked = chunks.slice(0, 14);
+    return truncate(picked.map((c, i) =>
+      `--- Extrait ${i + 1} [${c.source} · score ${c.score.toFixed(2)}] ---\n${truncate(c.text, 1800)}`
+    ).join("\n\n"), ASSISTANT_MAX_CHARS);
+  }
+  return assistantDumpContext(env, scope, body).catch(() => "");
+}
+
 async function assistantAnswer(env, body) {
   const scope = String(body?.scope || "");
   const cfg = ASSISTANT_SCOPES[scope];
@@ -2706,15 +2727,15 @@ async function assistantAnswer(env, body) {
   if (question.length > 4000) throw new Error("question too long");
 
   const context = await assistantContext(env, scope, body).catch(() => "");
-  const prompt = `Tu es l'assistant Lumaris de la section « ${cfg.label} ».
-${cfg.hint}
+  const prompt = `Tu es l'assistant Lumaris.
+Question posée depuis la section « ${cfg.label} » — mais ta base de connaissances couvre TOUTES les données de l'étudiant.
 
 RÈGLES :
 - Réponds en français, en Markdown (le frontend le rend : titres, listes, tableaux, **gras**, formules LaTeX \\(...\\)).
-- Appuie-toi UNIQUEMENT sur les données ci-dessous — si la réponse n'y figure pas, dis-le honnêtement au lieu d'inventer.
+- Appuie-toi sur les extraits ci-dessous, issus de TOUTES les bases de données (matières, chapitres, cours, tâches, événements, emploi du temps, notes, devoirs) — si la réponse n'y figure pas, dis-le honnêtement au lieu d'inventer. Tu peux croiser les informations de plusieurs sections.
 - Sois concis et directement utile (3-10 lignes en général, plus si la question l'exige).
 
-=== DONNÉES DE LA SECTION ===
+=== DONNÉES (AI Search — toutes les D1) ===
 ${context || "(aucune donnée disponible pour le moment)"}
 
 === QUESTION ===

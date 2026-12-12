@@ -115,6 +115,7 @@ const SUBJECT_EXTRA_COLUMNS = [
   ["has_calculator", "INTEGER DEFAULT 0"],
   ["has_converter", "INTEGER DEFAULT 0"],
   ["has_readings", "INTEGER DEFAULT 0"],
+  ["exam_templates", "TEXT"],
 ];
 let subjectColumnsReady = false;
 
