@@ -2664,16 +2664,37 @@ async function dumpRows(db, sql, binds = [], clipEach = 500, maxRows = 60) {
   } catch { return ""; }
 }
 
-// Fallback context — scoped raw D1 dump, used only when AI Search returns
-// nothing (index empty or binding unavailable).
+// Fallback context — raw D1 dump used only when AI Search returns nothing
+// (no instance yet / binding unavailable). ALWAYS covers every database,
+// whatever the section: the asked scope gets the detailed dump first, then
+// compact cross-domain listings so the model can answer from all data.
 async function assistantDumpContext(env, scope, body) {
   const parts = [];
+  const subjectId = Number(body?.subject_id);
+  const lessonId = Number(body?.lesson_id);
+  const hasId = (n) => Number.isFinite(n) && n > 0;
+
+  // 1) Chapter currently open in the UI — full row first when provided.
+  if (hasId(lessonId) && env.subjects_data) {
+    const ch = await env.subjects_data
+      .prepare("SELECT * FROM chapters WHERE lesson_id = ?")
+      .bind(lessonId).first().catch(() => null);
+    if (ch) {
+      parts.push(`=== CHAPITRE OUVERT (lesson_id=${lessonId}) ===\n${truncate(JSON.stringify(ch), 6000)}`);
+    }
+  }
+
+  // 2) Detailed dump for the asked scope.
   if (scope === "subjects") {
     const subs = await dumpRows(env.subjects_data,
       "SELECT subject_id, subject_name, ed_subject_code, ed_subject_name, teacher_notes FROM subjects ORDER BY subject_id", [], 400, 40);
     if (subs) parts.push(`=== MATIÈRES ===\n${subs}`);
+    // Focus subject first when the user is inside a subject detail.
+    const orderBy = hasId(subjectId)
+      ? `(subject_id = ${Math.trunc(subjectId)}) DESC, subject_id, lesson_id`
+      : "subject_id, lesson_id";
     const chs = await dumpRows(env.subjects_data,
-      `SELECT lesson_id, subject_id, lesson_name, lesson_scope, session_date, substr(COALESATE(body,''),1,700) AS body_excerpt, substr(COALESATE(mastery,''),1,300) AS mastery FROM chapters ORDER BY subject_id, lesson_id`, [], 900, 60);
+      `SELECT lesson_id, subject_id, lesson_name, lesson_scope, session_date, substr(COALESCE(body,''),1,700) AS body_excerpt, substr(COALESCE(mastery,''),1,300) AS mastery FROM chapters ORDER BY ${orderBy}`, [], 900, 60);
     if (chs) parts.push(`=== CHAPITRES ===\n${chs}`);
   } else if (scope === "tasks") {
     for (const t of ["tasks", "repeat_tasks", "events", "repeat_events"]) {
@@ -2694,10 +2715,39 @@ async function assistantDumpContext(env, scope, body) {
       "SELECT kind, eleve_id, created_at, substr(payload,1,3000) AS payload_excerpt FROM ed_imports ORDER BY id DESC", [], 3200, 3);
     if (imp) parts.push(`=== DERNIÈRES SYNCS ÉCOLEDIRECTE ===\n${imp}`);
   }
+
+  // 3) Compact cross-domain listings — the assistant must know about every
+  // database even when the detailed dump above covers only one scope.
+  if (scope !== "subjects") {
+    const subs = await dumpRows(env.subjects_data,
+      "SELECT subject_id, subject_name, teacher_notes FROM subjects ORDER BY subject_id", [], 300, 40);
+    if (subs) parts.push(`=== MATIÈRES (repères) ===\n${subs}`);
+    const chs = await dumpRows(env.subjects_data,
+      "SELECT lesson_id, subject_id, lesson_name, lesson_scope, session_date FROM chapters ORDER BY subject_id, lesson_id", [], 220, 80);
+    if (chs) parts.push(`=== CHAPITRES (titres) ===\n${chs}`);
+  }
+  if (scope !== "tasks") {
+    for (const t of ["tasks", "events"]) {
+      const rows = await dumpRows(env.timetable, `SELECT * FROM ${t} ORDER BY rowid DESC`, [], 260, 25);
+      if (rows) parts.push(`=== ${t.toUpperCase()} (extraits) ===\n${rows}`);
+    }
+  }
+  if (scope !== "notes") {
+    const marks = await dumpRows(env.school_data,
+      "SELECT mark_id, periode, matiere, titre, note, note_sur, coefficient, date FROM ed_marks ORDER BY date DESC", [], 260, 40);
+    if (marks) parts.push(`=== NOTES (extraits) ===\n${marks}`);
+    const hw = await dumpRows(env.school_data, "SELECT * FROM homeworks ORDER BY rowid DESC", [], 260, 30);
+    if (hw) parts.push(`=== DEVOIRS (extraits) ===\n${hw}`);
+  }
+  if (scope !== "timetable") {
+    const tt = await dumpRows(env.school_data,
+      "SELECT id, substr(payload,1,5000) AS payload, created_at FROM ed_timetable WHERE id = 1", [], 5500, 1);
+    if (tt) parts.push(`=== EMPLOI DU TEMPS (extrait) ===\n${tt}`);
+  }
+
   // Optional subject focus when the user is inside a subject detail.
-  const subjectId = Number(body?.subject_id);
-  if (scope === "subjects" && Number.isFinite(subjectId) && subjectId > 0) {
-    parts.push(`=== CHAPITRES DE LA MATIÈRE FOCUS (subject_id=${subjectId}) ===\n(voir la liste complète ci-dessus — réponds en priorité sur cette matière)`);
+  if (scope === "subjects" && hasId(subjectId)) {
+    parts.push(`=== CHAPITRES DE LA MATIÈRE FOCUS (subject_id=${subjectId}) ===\n(les chapitres de cette matière sont listés en premier dans le bloc CHAPITRES — réponds en priorité sur cette matière)`);
   }
   return truncate(parts.filter(Boolean).join("\n\n"), ASSISTANT_MAX_CHARS);
 }
