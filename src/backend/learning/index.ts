@@ -169,13 +169,38 @@ function extractJSON(text): any {
   return null;
 }
 
-function chapterSource(ch, opts: { includeCourse?: boolean } = {}) {
+// days.generated = cours généré par l'IA ; les autres clés (dates + legacy)
+// = contenu importé / rédigé à la main. Les consommateurs IA utilisent le
+// cours généré quand il existe, sinon tout le contenu disponible.
+function generatedCourseText(days) {
+  return String(days?.generated || "").trim();
+}
+
+function importedCourseText(days) {
+  return Object.entries(days || {})
+    .filter(([day]) => day !== "generated")
+    .map(([day, content]) => content)
+    .join("\n\n");
+}
+
+function aiCourseText(days) {
+  return generatedCourseText(days) || importedCourseText(days);
+}
+
+function chapterSource(ch, opts: { includeCourse?: boolean; importedOnly?: boolean } = {}) {
   const includeCourse = opts.includeCourse !== false;
-  const course = includeCourse
-    ? Object.entries(parseCourseDays(ch.body, ch.session_date))
-        .map(([day, content]) => `=== COURSE ${day === "legacy" ? "(date inconnue)" : day} ===\n${content}`)
-        .join("\n\n")
-    : "";
+  const days = parseCourseDays(ch.body, ch.session_date);
+  const generated = generatedCourseText(days);
+  const imported = Object.entries(days)
+    .filter(([day]) => day !== "generated")
+    .map(([day, content]) => `=== COURSE ${day === "legacy" ? "(date inconnue)" : day} ===\n${content}`)
+    .join("\n\n");
+  // importedOnly (régénération) : les jours datés = contenu importé, le cours
+  // généré est exclu. Sinon : le cours généré s'il existe, à défaut tout le
+  // contenu rédigé.
+  const course = !includeCourse ? ""
+    : opts.importedOnly ? imported
+    : generated ? `=== GENERATED COURSE ===\n${generated}` : imported;
   return [
     ch.teacher_notes && `=== TEACHER NOTES (how the teacher tests & her expectations) ===\n${ch.teacher_notes}`,
     ch.raw_lessons && `=== RAW LESSONS ===\n${ch.raw_lessons}`,
@@ -280,11 +305,21 @@ async function coursePlan(env, body) {
   const ch = await getChapter(env, body?.lesson_id);
   if (!ch) throw new Error("Chapter not found");
   const subjCtx = await subjectContextLine(env, ch.subject_id).catch(() => "");
-  // Full regeneration: the old generated course is NOT source material —
-  // only the imported content (notes, lessons, recordings) may feed the new
-  // course, otherwise the model just rewrites its own previous additions.
+  // Full regeneration: the old generated course is NOT source material WHEN
+  // real imports exist (raw lessons / recordings) — otherwise the model just
+  // rewrites its own previous additions. BUT the course body itself often IS
+  // the imported content (imports can target « Cours — jour de la date »),
+  // so it stays in the source whenever no raw lesson fields are filled.
+  // En régénération, la source = UNIQUEMENT le contenu importé : leçons
+  // brutes/enregistrées + jours datés du body (qui contiennent le texte
+  // importé « mis en forme »). Le cours généré (clé "generated") est exclu —
+  // l'ancien cours n'entre jamais dans la nouvelle génération.
   const regenerate = body?.regenerate === true;
-  const source = truncate(chapterSource(ch, { includeCourse: !regenerate }), 45000);
+  const hasRawLessons = !!(String(ch.raw_lessons || "").trim() || String(ch.raw_recorded_lessons || "").trim());
+  const source = truncate(chapterSource(ch, {
+    includeCourse: !regenerate || !hasRawLessons,
+    importedOnly: regenerate,
+  }), 45000);
   if (!source.trim()) throw new Error("No raw content to generate from — import a lesson first");
 
   // Optional "notions importantes" flagged by the user at build time.
@@ -382,12 +417,10 @@ async function courseSection(env, body) {
   const subjCtx = await subjectContextLine(env, ch?.subject_id).catch(() => "");
   // Prefer the plan-time source snapshot: during a regeneration the chapter
   // body is cleared section by section, so re-reading it would shrink the
-  // source for later sections.
-  // Regeneration must never see previously generated content — not even in
-  // source snapshots taken before this rule existed: strip the archived
-  // course block (always the last === EXISTING COURSE === section).
-  const rawSource = payload.source || chapterSource(ch, { includeCourse: payload.regenerate !== true });
-  const source = payload.regenerate === true ? rawSource.split("=== EXISTING COURSE ===")[0] : rawSource;
+  // source for later sections. The snapshot already contains exactly the
+  // material coursePlan decided is source (raw imports, plus the existing
+  // course when it IS the imported content).
+  const source = payload.source || chapterSource(ch);
   const excerpt = truncate(sliceForSection(source, i, sections.length), 30000);
   const prev = i > 0 ? sections[i - 1].title : "";
   const keyConcepts = Array.isArray(payload.key_concepts) ? payload.key_concepts : [];
@@ -426,11 +459,16 @@ FORMAT CONTRACT (the frontend renders exactly this — follow it strictly):
   // the leading heading from the content to avoid a duplicated title.
   const text = content.trim().replace(/^#{1,4}\s+[^\n]*\n+/, "");
   const header = `\n\n## ${sections[i].title}\n\n`;
-  // First write of a regeneration wipes every existing course day so the new
-  // course REPLACES the old one instead of being appended to it.
-  const days = payload.regenerate && !payload.cleared ? {} : parseCourseDays(ch.body, ch.session_date);
+  // Le cours généré vit dans la clé réservée "generated" — séparée des jours
+  // datés qui contiennent le contenu importé / mis en forme. Une
+  // régénération réinitialise UNIQUEMENT cette clé : le contenu importé est
+  // préservé, l'ancien cours généré est écrasé.
+  const prevDays = parseCourseDays(ch.body, ch.session_date);
+  const days = payload.regenerate && !payload.cleared
+    ? Object.fromEntries(Object.entries(prevDays).filter(([day]) => day !== "generated"))
+    : prevDays;
+  days.generated = `${days.generated || ""}${header}${text}\n`;
   const courseDay = courseDayFor(ch);
-  days[courseDay] = `${days[courseDay] || ""}${header}${text}\n`;
   await updateChapter(env, job.lesson_id, { body: serializeCourseDays(days, courseDay) });
   if (payload.regenerate && !payload.cleared) payload.cleared = true;
 
@@ -441,9 +479,13 @@ FORMAT CONTRACT (the frontend renders exactly this — follow it strictly):
     payload: JSON.stringify(payload),
   });
   if (allDone) {
-    // Course complete → mind map always; diagram only when the user asked
-    // for schemas at generation time; definitions always.
-    try { await chapterVisuals(env, job.lesson_id, { diagram: payload.with_diagram !== false }); } catch {}
+    // Course complete → mind map always; diagram when the user asked for
+    // schemas at generation time OR when the chapter already has one (a
+    // regeneration must REBUILD existing visuals, never silently drop them);
+    // definitions always.
+    const chRow = await getChapter(env, job.lesson_id).catch(() => null);
+    const hasDiagram = !!(chRow?.diagram && String(chRow.diagram).trim() && String(chRow.diagram).trim() !== "null");
+    try { await chapterVisuals(env, job.lesson_id, { diagram: payload.with_diagram !== false || hasDiagram }); } catch {}
     try { await chapterLexicon(env, job.lesson_id); } catch {}
   }
   return { section: i, done: true, progress: progressOf(payload), status: allDone ? "done" : "running" };
@@ -460,7 +502,22 @@ Node shape:
 - Exactly ONE node has type "root" (the chapter title). "frame" = big rounded container, "node" = idea box, "leaf" = small detail pill, "group" = thematic cluster.
 - MIRROR THE COURSE STRUCTURE: root = chapter, first-level children = the course's ## sections IN ORDER, deeper levels = that section's ### subsections and key ideas. Do not invent branches that are not in the course.
 - "links" connect CHILDREN of the same node by their index in "children" (0-based). Use them sparingly for real cross-relations.
-- "text" uses the SAME markup as the course body — the frontend renders it with the course renderer. Keep each node's text SHORT: a definition, a formula, a step — never a paragraph.`;
+- "text" uses the SAME markup as the course body — the frontend renders it with the course renderer. Keep each node's text SHORT: a definition, a formula, a step — never a paragraph.
+- EVERY node MUST have a short, meaningful "title" — never empty, never a generic label like "Suite" or "Divers".
+
+SEMANTIC COLOR LEGEND — color encodes MEANING, never decoration. A student must guess a node's role from its color alone:
+- "blue"   = définition / notion
+- "green"  = exemple / application
+- "violet" = formule / méthode / procédure
+- "orange" = étape / chronologie / processus
+- "red"    = attention / piège / erreur fréquente
+- "teal"   = notion clé / idée centrale
+- "pink"   = fait / date / donnée
+- "yellow" = à retenir / synthèse
+- "gray"   = structure / regroupement (groups & frames)
+- "cyan"   = root ONLY
+The SAME meaning always gets the SAME color across the whole map — never rainbow the map for looks. Nodes without a semantic role use their section's dominant color or gray. "fill":"soft" everywhere ("solid" at most ONCE, on the single most important node); "border":"solid" for node/leaf ("none" allowed for leaf pills); group/frame keep their structural style.
+Encadrés inside "text": :::important / :::piege ONLY when the course flags a real warning or common mistake; :::exemple for genuine examples; :::formule for formulas; :::note at most once per branch — never decorative.`;
 
 const DIAGRAM_SPEC = `DIAGRAM OUTPUT CONTRACT — produce ONE JSON object {"diagram": <figure>|null}:
 
@@ -478,20 +535,35 @@ SCIENTIFIC FIGURES — for science chapters, build a REAL scientific figure, not
 - Pick the figure TYPE that fits the content BEST among: molecule, cell/anatomy, lab setup, process flow, cycle, hierarchy, comparison, timeline, cause→effect. A labeling/anatomy figure MUST use tags on the parts and matching tags on the labels list.
 - The figure must teach ONE concrete thing from THIS chapter (its molecule, cell, experiment or mechanism) — never a generic decoration. If nothing in the course genuinely benefits from a visual, return "diagram": null.`;
 
-async function chapterVisuals(env, lessonId, opts: { diagram?: boolean } = {}) {
+async function chapterVisuals(env, lessonId, opts: { diagram?: boolean; update?: boolean } = {}) {
   const wantDiagram = opts.diagram !== false;
   const ch = await getChapter(env, lessonId);
   if (!ch) throw new Error("Chapter not found");
   const days = parseCourseDays(ch.body, ch.session_date);
-  const course = Object.values(days).filter(Boolean).join("\n\n").slice(0, 32000);
+  const course = (aiCourseText(days) || "").slice(0, 32000);
   const source = truncate(chapterSource(ch), 16000);
   if (!course.trim() && !source.trim()) throw new Error("No course content to visualize");
+
+  // Mode actualisation (post-import) : les visuels existants sont fournis au
+  // modèle pour être mis à jour — branches conservées si toujours valides,
+  // ajustées si le contenu a changé, nouvelles branches pour les notions
+  // ajoutées — au lieu d'une régénération complète à chaque import.
+  const incremental = opts.update === true;
+  const clipJson = (v, n = 12000) => {
+    try {
+      const s = typeof v === "string" ? v : JSON.stringify(v);
+      return s && s !== "null" ? (s.length > n ? s.slice(0, n) + "…" : s) : "";
+    } catch { return ""; }
+  };
+  const existingMind = incremental ? clipJson(ch.mind_card) : "";
+  const existingDiag = incremental ? clipJson(ch.diagram) : "";
 
   const subjCtx = await subjectContextLine(env, ch.subject_id).catch(() => "");
   const context = `=== COURSE ===\n${course || "(not generated yet)"}\n\n=== RAW SOURCE ===\n${source || "(none)"}`;
   const fields: any = {};
   const updated: string[] = [];
   const subjLine = subjCtx ? `${subjCtx}\n` : "";
+  const updateRule = (what) => `- UPDATE MODE: an existing ${what} is provided below — return the COMPLETE updated version: keep every element still valid and correctly placed, adjust what the new content changed, ADD elements for genuinely new content, REMOVE only what was deleted. Do not rebuild from scratch when updating is enough.`;
 
   // 1) Mind map — ALWAYS generated, dedicated call so the JSON is not truncated.
   try {
@@ -501,7 +573,9 @@ ${MIND_CARD_SPEC}
 
 Rules:
 - Everything in French (or the course's language).
+- Colors, fills, borders, encadrés and titles follow the SEMANTIC COLOR LEGEND — meaning first, aesthetics never.
 - Respond with STRICT JSON only: {"mind_card":{...}}
+${existingMind ? `\n${updateRule("mind map")}\n\n=== EXISTING MIND MAP ===\n${existingMind}` : ""}
 
 ${context}`;
     const parsed = extractJSON(await ai(env, prompt, 14000));
@@ -522,11 +596,15 @@ ${DIAGRAM_SPEC}
 Rules:
 - Everything in French (or the course's language).
 - Respond with STRICT JSON only: {"diagram":{...}|null}
+${existingDiag ? `\n${updateRule("diagram")}\n\n=== EXISTING DIAGRAM ===\n${existingDiag}` : ""}
 
 ${context}`;
       const parsed = extractJSON(await ai(env, prompt, 8000));
-      if (parsed?.diagram && typeof parsed.diagram === "object") {
-        fields.diagram = JSON.stringify(parsed.diagram);
+      // Écrasant : un "diagram":null explicite de l'IA EFFACE l'ancien schéma
+      // (plus de visual obsolète qui survit à une régénération).
+      if (parsed && "diagram" in parsed) {
+        fields.diagram = parsed.diagram && typeof parsed.diagram === "object"
+          ? JSON.stringify(parsed.diagram) : null;
         updated.push("diagram");
       }
     } catch { /* diagram is optional */ }
@@ -555,8 +633,7 @@ async function chapterLexicon(env, lessonId) {
   const ch = await getChapter(env, lessonId);
   if (!ch?.body?.trim()) return { skipped: true };
   const days = parseCourseDays(ch.body, ch.session_date);
-  const courseText = Object.entries(days)
-    .map(([d, c]) => `=== ${d} ===\n${c}`).join("\n").slice(0, 30000);
+  const courseText = aiCourseText(days).slice(0, 30000);
   if (!courseText.trim()) return { skipped: true };
 
   // Existing key concepts (user-flagged entries must be preserved).
@@ -681,6 +758,10 @@ async function flashcards(env, body) {
   const focus = String(body?.focus || "").trim().slice(0, 2000);
   const focusBlock = focus ? `\nPRIORITY TARGET — the student is weak on these notions, EVERY card must cover them: ${focus}\n` : "";
   const subjCtx = await subjectContextLine(env, ch.subject_id).catch(() => "");
+  // Nombre de cartes proportionné à la quantité de matière — plus de minimum
+  // fixe : une courte leçon n'a pas besoin de 15 cartes.
+  const perCard = 350;
+  const targetCards = Math.max(4, Math.min(45, Math.round(source.length / perCard)));
   const prompt = `You are an expert flashcard designer.${subjCtx ? ` ${subjCtx}` : ""} From the course material below, create EVERY flashcard needed to memorize it — miss nothing: definitions, formulas, dates, names, mechanisms, comparisons, exceptions.${focusBlock}
 
 Respond with STRICT JSON only:
@@ -690,7 +771,7 @@ Rules:
 - Cover ALL sections and ALL key facts of the source.
 - Vary kinds: question/answer, cloze deletion, reversed (definition → term), formulas, comprehension ("why is X true?").
 - Every card must include learn, front, back, hint and ai_commentary. Use an empty hint only when no useful clue exists.
-- At least 15 cards; more if the source is rich. No duplicates.
+- CARD COUNT MUST FIT THE MATERIAL: aim for about ${targetCards} cards — roughly one per ${perCard} characters of source. A short lesson gets few cards, a rich course gets many. Never pad with trivial cards and never skip key facts to hit a number. No duplicates.
 - JSON only, no markdown.`;
 
   const raw = await ai(env, `${prompt}\n\n=== COURSE ===\n${source}`, 8000);
@@ -981,7 +1062,11 @@ async function chapterSessionHistory(env, body) {
 }
 
 function courseOnlySource(chapter) {
-  return Object.entries(parseCourseDays(chapter.body, chapter.session_date))
+  const days = parseCourseDays(chapter.body, chapter.session_date);
+  const generated = generatedCourseText(days);
+  if (generated) return generated;
+  return Object.entries(days)
+    .filter(([day]) => day !== "generated")
     .map(([day, content]) => `=== ${day === "legacy" ? "COURS" : `COURS DU ${day}`} ===\n${content}`)
     .join("\n\n")
     .trim();
@@ -1689,16 +1774,24 @@ async function synthesis(env, body) {
   for (const chapter of chapters) {
     const courseDays = parseCourseDays(chapter.body, chapter.session_date);
     if (courseDays.legacy?.trim()) undatedCount++;
+    const meta = {
+      lesson_id: Number(chapter.lesson_id),
+      lesson_name: chapter.lesson_name || "Chapitre",
+      subject_id: Number(chapter.subject_id),
+      subject_name: subjectNames.get(Number(chapter.subject_id)) || "",
+    };
     for (const [date, content] of Object.entries(courseDays)) {
       if (!validDayKey(date) || date < from || date > through || !String(content).trim()) continue;
-      entries.push({
-        lesson_id: Number(chapter.lesson_id),
-        lesson_name: chapter.lesson_name || "Chapitre",
-        subject_id: Number(chapter.subject_id),
-        subject_name: subjectNames.get(Number(chapter.subject_id)) || "",
-        date,
-        content: String(content).trim(),
-      });
+      entries.push({ ...meta, date, content: String(content).trim() });
+    }
+    // Le cours généré (clé "generated") n'a pas de date propre — on l'attache
+    // au jour de séance du chapitre pour la synthèse par période.
+    const generated = generatedCourseText(courseDays);
+    if (generated) {
+      const genDate = courseDayFor(chapter);
+      if (genDate >= from && genDate <= through) {
+        entries.push({ ...meta, date: genDate, content: generated });
+      }
     }
   }
   if (!entries.length) {
@@ -2570,8 +2663,12 @@ async function editCourse(env, body) {
   const allowFlash = targets.has("flashcards");
   if (!allowBody && !allowRaw && !allowFlash) throw new Error("Pick at least one target");
   const courseDays = parseCourseDays(ch.body, ch.session_date);
-  const courseDate = /^\d{4}-\d{2}-\d{2}$/.test(String(body?.course_date || ""))
-    ? String(body.course_date) : courseDayFor(ch);
+  // « body » = le cours généré quand il existe (clé "generated") ; sinon le
+  // jour de cours daté comme avant.
+  const hasGenerated = !!generatedCourseText(courseDays);
+  const courseDate = hasGenerated ? "generated"
+    : /^\d{4}-\d{2}-\d{2}$/.test(String(body?.course_date || ""))
+      ? String(body.course_date) : courseDayFor(ch);
   const currentCourse = courseDays[courseDate] || "";
 
   const clip = (s, n) => {
@@ -2900,7 +2997,7 @@ export async function LearningFunction(env, subpath, method, body, sessionPayloa
       case "learn": return await learn(env, body);
       case "learn-debrief": return await learnDebrief(env, body);
       case "edit-course": return await editCourse(env, body);
-      case "chapter-visuals": return await chapterVisuals(env, body?.lesson_id);
+      case "chapter-visuals": return await chapterVisuals(env, body?.lesson_id, { update: body?.update === true });
       case "chapter-definitions": return await chapterLexicon(env, body?.lesson_id);
       case "clean-lesson": return await cleanLesson(env, body);
       case "assistant": return await assistantAnswer(env, body);

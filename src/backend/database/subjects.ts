@@ -35,13 +35,16 @@ export function parseCourseDays(value: unknown, fallbackDate = ""): Record<strin
     const courseMap = parsed as Record<string, unknown>;
     const entries = Object.entries(courseMap);
     const hasDateKey = entries.some(([key]) => validCourseDay(key));
-    if (hasDateKey || typeof courseMap.legacy === "string") {
+    // "generated" = réservé au cours généré par l'IA — séparé des jours
+    // datés qui contiennent le contenu importé / mis en forme.
+    if (hasDateKey || typeof courseMap.legacy === "string" || typeof courseMap.generated === "string") {
       const days: Record<string, string> = {};
       for (const [key, content] of entries) {
         const day = validCourseDay(key);
         if (day && content != null) days[day] = typeof content === "string" ? content : JSON.stringify(content);
       }
       if (typeof courseMap.legacy === "string" && courseMap.legacy.trim()) days.legacy = courseMap.legacy;
+      if (typeof courseMap.generated === "string" && courseMap.generated.trim()) days.generated = courseMap.generated;
       return days;
     }
   }
@@ -383,6 +386,13 @@ export async function SubjectsFunction(env, subpath, method, body) {
       const cols = await tableColumns(db, "chapters");
       const clean = pickFields(body?.fields || {}, cols);
       delete clean.lesson_id;
+      // Colonnes gérées par l'IA / le système — jamais inscriptibles par un
+      // client (update-chapter) : error_log (journal des erreurs de l'élève),
+      // mind_card, diagram, flashcards, definitions, key_concepts,
+      // translations, mastery, gaps. Le worker les écrit via updateChapter()
+      // en interne, pas par cet endpoint. (review_plan reste inscriptible :
+      // le plan de révision est généré côté client.)
+      for (const k of ["error_log", "mind_card", "diagram", "flashcards", "definitions", "key_concepts", "translations", "mastery", "gaps"]) delete clean[k];
       if (clean.subject_id !== undefined) clean.subject_id = Number(clean.subject_id);
       if (clean.body !== undefined || clean.session_date !== undefined) {
         const existing = await db.prepare("SELECT body, session_date FROM chapters WHERE lesson_id = ?")
