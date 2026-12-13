@@ -143,28 +143,75 @@ async function fastAI(env, prompt, maxTokens = 1500, conv = null) {
   return res.response || "";
 }
 
+// Appel IA + parsing JSON tolérant : si la 1re réponse est inexploitable
+// (tronquée ou malformée), une 2e passe demande un JSON compact.
+async function aiJSON(env, prompt, maxTokens = 8000) {
+  let parsed = extractJSON(await ai(env, prompt, maxTokens));
+  if (parsed == null) {
+    parsed = extractJSON(await ai(env,
+      `${prompt}\n\nRAPPEL FINAL : réponds UNIQUEMENT avec le JSON demandé — compact, sans markdown, sans texte avant/après. Si la réponse risque d'être longue, raccourcis le résumé.`
+    , Math.min(maxTokens + 2000, 12000)));
+  }
+  return parsed;
+}
+
+// Referme un JSON tronqué : ajoute le guillemet manquant puis les
+// accolades/crochets ouverts, de la plus interne à la plus externe.
+function closeJSON(s) {
+  const stack = [];
+  const pairs = { "{": "}", "[": "]" };
+  const opens = { "}": "{", "]": "[" };
+  let inStr = false, esc = false;
+  for (const c of s) {
+    if (esc) { esc = false; continue; }
+    if (c === "\\") { esc = true; continue; }
+    if (c === '"') { inStr = !inStr; continue; }
+    if (inStr) continue;
+    if (c === "{" || c === "[") stack.push(c);
+    else if (c === "}" || c === "]") {
+      if (stack[stack.length - 1] === opens[c]) stack.pop();
+    }
+  }
+  let out = s;
+  if (inStr) out += '"';
+  for (let i = stack.length - 1; i >= 0; i--) out += pairs[stack[i]];
+  return out;
+}
+
 function extractJSON(text): any {
   if (!text) return null;
   const fence = text.match(/```(?:json)?\s*([\s\S]*?)```/);
   const candidate = fence ? fence[1] : text;
   const start = candidate.search(/[[{]/);
   if (start === -1) return null;
-  const open = candidate[start];
-  const close = open === "[" ? "]" : "}";
-  let depth = 0, inStr = false, esc = false;
+  // Scan avec pile : trouve la fin exacte du 1er objet/array équilibré.
+  const stack = [];
+  const opens = { "}": "{", "]": "[" };
+  let inStr = false, esc = false, end = -1;
   for (let i = start; i < candidate.length; i++) {
     const c = candidate[i];
     if (esc) { esc = false; continue; }
     if (c === "\\") { esc = true; continue; }
     if (c === '"') { inStr = !inStr; continue; }
     if (inStr) continue;
-    if (c === open) depth++;
-    else if (c === close) {
-      depth--;
-      if (depth === 0) {
-        try { return JSON.parse(candidate.slice(start, i + 1)); } catch { return null; }
-      }
+    if (c === "{" || c === "[") stack.push(c);
+    else if (c === "}" || c === "]") {
+      if (stack[stack.length - 1] === opens[c]) stack.pop();
+      if (!stack.length) { end = i; break; }
     }
+  }
+  if (end !== -1) {
+    try { return JSON.parse(candidate.slice(start, end + 1)); } catch { return null; }
+  }
+  // JSON tronqué (maxTokens atteint) : on tente de le réparer en refermant
+  // les structures ; si le dernier élément est incomplet on le coupe et on
+  // re-essaie — un résumé partiel vaut mieux qu'une erreur.
+  let repaired = closeJSON(candidate.slice(start));
+  for (let attempt = 0; attempt < 12; attempt++) {
+    try { return JSON.parse(repaired); } catch { /* on coupe plus court */ }
+    const cut = repaired.lastIndexOf(",");
+    if (cut <= start + 1) break;
+    repaired = closeJSON(repaired.slice(0, cut));
   }
   return null;
 }
@@ -1820,7 +1867,7 @@ Règles :
 - Les réponses doivent être exactes selon les sources; n'invente aucune information.
 - source_date et source_lesson_id doivent correspondre à une séance listée dans le contenu.
 - JSON seulement, sans markdown autour du JSON.`;
-    const parsed = extractJSON(await ai(env, `${prompt}\n\n=== COURS ===\n${source}`, 8000));
+    const parsed = await aiJSON(env, `${prompt}\n\n=== COURS ===\n${source}`, 10000);
     const exercises = Array.isArray(parsed?.exercises) ? parsed.exercises : [];
     if (!String(parsed?.summary || "").trim() || !exercises.length) {
       throw new Error("L'IA n'a pas produit une synthèse et des exercices valides");
@@ -1892,7 +1939,7 @@ Règles :
 - N'invente aucune information.
 ${cardRules}
 - JSON seulement, sans markdown autour du JSON.`;
-  const parsed = extractJSON(await ai(env, `${prompt}\n\n=== COURS ===\n${source}`, missingEntries.length ? 8000 : 4000));
+  const parsed = await aiJSON(env, `${prompt}\n\n=== COURS ===\n${source}`, missingEntries.length ? 10000 : 5000);
   if (!String(parsed?.summary || "").trim()) throw new Error("L'IA n'a pas produit de synthèse valide");
 
   const cardsByLesson = new Map();
