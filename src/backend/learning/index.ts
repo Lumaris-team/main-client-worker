@@ -1802,6 +1802,53 @@ function dayOffset(day, offset) {
   return date.toISOString().slice(0, 10);
 }
 
+// Fusionne des flashcards générées dans les chapters (dédup par "front") et
+// retourne les cartes fraîches sélectionnées avec leurs métadonnées source.
+// Partagé entre le chemin mono-appel et les étapes fractionnées.
+async function mergeSynthesisFlashcards(env, selectedChapters, entries, generated, allowed) {
+  const byLesson = new Map();
+  for (const rawCard of generated) {
+    const lessonId = Number(rawCard?.source_lesson_id);
+    const date = String(rawCard?.source_date || "");
+    const entry = allowed.get(`${lessonId}:${date}`);
+    if (!entry) continue;
+    const card = normalizedCards([rawCard], entry.lesson_id, entry.date)[0];
+    if (!card) continue;
+    card.source_date = entry.date;
+    if (!byLesson.has(entry.lesson_id)) byLesson.set(entry.lesson_id, []);
+    byLesson.get(entry.lesson_id).push(card);
+  }
+
+  const fresh = [];
+  for (const [lessonId, lessonFresh] of byLesson) {
+    const chapter = selectedChapters.find((item) => Number(item.lesson_id) === lessonId);
+    if (!chapter) continue;
+    const previous = normalizeFlashcards(chapter.flashcards, chapter.lesson_id) || { cards: [] };
+    const seen = new Set(previous.cards.map((card) => String(card.front || "").trim().toLowerCase()));
+    const merged = [...previous.cards, ...lessonFresh.filter((card) => {
+      const key = String(card.front || "").trim().toLowerCase();
+      if (!key || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    })];
+    await updateChapter(env, chapter.lesson_id, {
+      flashcards: JSON.stringify({ ...previous, cards: merged, generated_at: new Date().toISOString() }),
+    });
+    fresh.push(...lessonFresh.filter((card) => {
+      const key = String(card.front || "").trim().toLowerCase();
+      return key && !previous.cards.some((existing) =>
+        String(existing.front || "").trim().toLowerCase() === key
+      );
+    }).map((card) => ({
+      ...card,
+      source_lesson_id: Number(chapter.lesson_id),
+      source_lesson_name: chapter.lesson_name || "Chapitre",
+      source_date: card.source_date || entries.find((entry) => entry.lesson_id === Number(chapter.lesson_id))?.date || "",
+    })));
+  }
+  return fresh;
+}
+
 async function synthesis(env, body) {
   const amount = Math.min(365, Math.max(1, Math.round(Number(body?.amount) || 1)));
   const unit = body?.unit === "days" ? "days" : "weeks";
@@ -1853,6 +1900,81 @@ async function synthesis(env, body) {
   ).join("\n\n"), 32000);
   const datedEntries = entries.map(({ lesson_id, lesson_name, subject_name, date }) =>
     ({ lesson_id, lesson_name, subject_name, date }));
+
+  const step = String(body?.step || "");
+
+  if (mode === "exercises" && step === "summary") {
+    // Étape 1 fractionnée : synthèse + difficultés + plan d'exercices (léger).
+    const prompt = `Tu es un tuteur scolaire. À partir exclusivement des cours ci-dessous, prépare une révision globale en français.
+Le "summary" est un texte markdown riche : titres, listes, encadrés :::note/:::important/:::piege/:::exemple/:::formule/:::synthetise, tableaux pipe et formules LaTeX \\(...\\)/\\[...\\] quand c'est pertinent.
+"plan" = la liste des exercices à produire ensuite (5 à 10), chacun :
+- "format" : format d'affichage le plus adapté (variété encouragée) — un de : ${COMPONENTS.join(", ")}
+- "question" : l'énoncé complet de ce que l'élève devra faire (sans la réponse)
+- "source_date" / "source_lesson_id" : la séance réelle d'origine
+${QUESTION_FORMAT_SPEC}
+Réponds uniquement en JSON strict :
+{"summary":"synthèse organisée des notions essentielles","difficulties":"markdown : par matière, ce qui ne va pas — pièges fréquents, confusions, erreurs à éviter, points difficiles","plan":[{"format":"...","question":"...","source_date":"AAAA-MM-JJ","source_lesson_id":1}]}
+Règles :
+- Résume toutes les séances et garde les notions, définitions, méthodes, exceptions et formules importantes.
+- "difficulties" est OBLIGATOIRE : un récapitulatif PAR MATIÈRE (utilise le nom de la matière en titre) de ce qui ne va pas — pièges classiques, confusions entre notions, erreurs fréquentes, points difficiles à retenir. Basé sur les cours uniquement, sans inventer.
+- Le plan couvre toutes les dates et matières présentes; n'invente aucune information.
+- JSON seulement, sans markdown autour du JSON.`;
+    const parsed = await aiJSON(env, `${prompt}\n\n=== COURS ===\n${source}`, 8000);
+    const summary = String(parsed?.summary ?? parsed?.resume ?? parsed?.synthese ?? parsed?.résumé ?? "").trim();
+    const difficulties = String(parsed?.difficulties ?? parsed?.difficultes ?? "").trim();
+    let plan = parsed?.plan ?? parsed?.exercises_plan ?? parsed?.exercices_plan ?? parsed?.exercises ?? parsed?.exercices;
+    if (plan && !Array.isArray(plan) && typeof plan === "object") plan = Object.values(plan);
+    const cleanPlan = (Array.isArray(plan) ? plan : []).map((it: any) => ({
+      format: String(it?.format ?? it?.type ?? it?.component ?? "").trim(),
+      question: String(it?.question ?? it?.consigne ?? it?.enonce ?? it?.énoncé ?? "").trim(),
+      source_date: validDayKey(it?.source_date ?? it?.date) ? String(it.source_date ?? it.date) : "",
+      source_lesson_id: Number(it?.source_lesson_id ?? it?.lesson_id ?? it?.chapitre) || 0,
+    })).filter((it: any) => it.question);
+    if (!summary || !cleanPlan.length) throw new Error("L'IA n'a pas produit de synthèse valide");
+    return {
+      method: "global_synthesis", mode, from, through, days,
+      lessons: datedEntries, undated_count: undatedCount,
+      summary, difficulties, plan: cleanPlan,
+    };
+  }
+
+  if (mode === "exercises" && step === "exercises") {
+    // Étape 2 fractionnée : un lot d'exercices complet pour un sous-ensemble du plan.
+    const items = (Array.isArray(body?.items) ? body.items : []).slice(0, 12).map((it: any) => ({
+      format: String(it?.format || it?.type || it?.component || "").trim(),
+      question: String(it?.question || it?.consigne || it?.enonce || "").trim(),
+      source_date: validDayKey(it?.source_date ?? it?.date) ? String(it.source_date ?? it.date) : "",
+      source_lesson_id: Number(it?.source_lesson_id ?? it?.lesson_id) || 0,
+    })).filter((it: any) => it.question);
+    if (!items.length) throw new Error("items requis");
+    const planList = items.map((it: any, i: number) =>
+      `${i + 1}. ${it.question} — format:${it.format || "auto"} — ${it.source_date || "?"} — lesson ${it.source_lesson_id || "?"}`).join("\n");
+    const prompt = `Tu es un tuteur scolaire. Pour CHACUN des ${items.length} exercices planifiés ci-dessous, produis l'exercice interactif complet.
+${QUESTION_FORMAT_SPEC}
+Réponds uniquement en JSON strict :
+{"exercises":[{"format":"<format>","question":"...","details":{...},"answer":{...},"hint":"indice facultatif","explanation":"correction expliquée","source_date":"AAAA-MM-JJ","source_lesson_id":1}]}
+Règles :
+- EXACTEMENT ${items.length} exercices, dans le même ordre que le plan; "question" = l'énoncé de l'exercice planifié (tu peux l'enrichir légèrement).
+- "answer" = la réponse exacte selon les cours; "details" = le payload du format choisi.
+- "source_date" et "source_lesson_id" recopiés du plan correspondant.
+- Couvre les notions des cours sans inventer; JSON seulement.`;
+    const parsed = await aiJSON(env, `${prompt}\n\n=== PLAN ===\n${planList}\n\n=== COURS ===\n${source}`, 8000);
+    let exercises = parsed?.exercises ?? parsed?.exercices ?? parsed?.questions ?? parsed?.exercice;
+    if (exercises && !Array.isArray(exercises) && typeof exercises === "object") exercises = Object.values(exercises);
+    const normalized = (Array.isArray(exercises) ? exercises : []).map((exercise: any, i: number) => {
+      const item = normalizeFormattedQuestion(exercise, i, 3);
+      if (!item) return null;
+      const planIt = items[i] || {};
+      const srcDate = exercise?.source_date ?? exercise?.date ?? planIt.source_date;
+      const srcLesson = exercise?.source_lesson_id ?? exercise?.lesson_id ?? planIt.source_lesson_id;
+      return {
+        ...item,
+        source_date: validDayKey(srcDate) ? srcDate : (planIt.source_date || ""),
+        source_lesson_id: Number(srcLesson) || planIt.source_lesson_id || 0,
+      };
+    }).filter((exercise: any) => exercise.question && exercise.answer);
+    return { exercises: normalized };
+  }
 
   if (mode === "exercises") {
     const prompt = `Tu es un tuteur scolaire. À partir exclusivement des cours ci-dessous, prépare une révision globale en français.
@@ -1939,6 +2061,56 @@ Règles :
   const coveredSessions = new Set(existingCards.map((card) => `${card.source_lesson_id}:${card.source_date}`));
   const missingEntries = entries.filter((entry) => !coveredSessions.has(`${entry.lesson_id}:${entry.date}`));
 
+  // Étape 1 fractionnée : synthèse + difficultés seules, + l'état des cartes.
+  if (step === "summary") {
+    const prompt = `Tu es un tuteur scolaire. Résume en français les séances ci-dessous sans ajouter de connaissances externes.
+Réponds uniquement en JSON strict : {"summary":"synthèse organisée des notions essentielles","difficulties":"markdown : par matière, ce qui ne va pas — pièges fréquents, confusions, erreurs à éviter, points difficiles"}
+Règles :
+- Le résumé couvre toutes les séances, notions, définitions, méthodes, exceptions et formules importantes. C'est un texte markdown riche : titres, listes, encadrés :::note/:::important/:::piege/:::exemple/:::formule/:::synthetise, tableaux pipe et formules LaTeX \\(...\\)/\\[...\\] quand c'est pertinent.
+- "difficulties" est OBLIGATOIRE : un récapitulatif PAR MATIÈRE (nom de la matière en titre) de ce qui ne va pas — pièges classiques, confusions, erreurs fréquentes, points difficiles. Basé sur les cours uniquement, sans inventer.
+- N'invente aucune information.
+- JSON seulement, sans markdown autour du JSON.`;
+    const parsed = await aiJSON(env, `${prompt}\n\n=== COURS ===\n${source}`, 8000);
+    const summary = String(parsed?.summary ?? parsed?.resume ?? parsed?.synthese ?? parsed?.résumé ?? "").trim();
+    if (!summary) throw new Error("L'IA n'a pas produit de synthèse valide");
+    return {
+      method: "global_synthesis", mode, from, through, days,
+      lessons: datedEntries, undated_count: undatedCount,
+      summary,
+      difficulties: String(parsed?.difficulties ?? parsed?.difficultes ?? "").trim(),
+      existing_cards: existingCards,
+      missing: missingEntries.map(({ lesson_id, lesson_name, subject_name, date }) =>
+        ({ lesson_id, lesson_name, subject_name, date })),
+    };
+  }
+
+  // Étape 2 fractionnée : flashcards pour un lot de séances.
+  if (step === "cards") {
+    const wanted = new Set((Array.isArray(body?.sessions) ? body.sessions : []).slice(0, 12)
+      .map((s: any) => `${Number(s?.lesson_id)}:${String(s?.date || "")}`));
+    const batchEntries = entries.filter((entry) => wanted.has(`${entry.lesson_id}:${entry.date}`));
+    if (!batchEntries.length) return { cards: [] };
+    const batchSource = truncate(batchEntries.map((entry) =>
+      `=== ${entry.date} · ${entry.subject_name} · ${entry.lesson_name} (lesson_id=${entry.lesson_id}) ===\n${entry.content}`
+    ).join("\n\n"), 24000);
+    const batchList = batchEntries.map((entry) =>
+      `${entry.date} · ${entry.subject_name} · ${entry.lesson_name} (lesson_id=${entry.lesson_id})`).join("\n");
+    const prompt = `Tu es un tuteur scolaire. Pour CHACUNE des séances listées ci-dessous, crée 2 à 4 flashcards de révision.
+Réponds uniquement en JSON strict :
+{"flashcards":[{"source_lesson_id":1,"source_date":"AAAA-MM-JJ","learn":"notion apprise","front":"question","back":"réponse complète","hint":"indice","ai_commentary":"note pédagogique"}]}
+Règles :
+- source_lesson_id et source_date DOIVENT correspondre à une séance listée ci-dessous — recopie-les exactement.
+- Chaque flashcard teste une notion, définition, méthode, exception ou formule importante de SA séance.
+- La note IA explique brièvement l'idée clé ou le piège testé.
+- N'invente aucune information; JSON seulement.`;
+    const parsed = await aiJSON(env, `${prompt}\n\n=== SÉANCES ===\n${batchList}\n\n=== CONTENU ===\n${batchSource}`, 8000);
+    const generated = Array.isArray(parsed?.flashcards) ? parsed.flashcards
+      : (Array.isArray(parsed?.cards) ? parsed.cards : []);
+    const allowed = new Map(batchEntries.map((entry) => [`${entry.lesson_id}:${entry.date}`, entry]));
+    const cards = await mergeSynthesisFlashcards(env, selectedChapters, entries, generated, allowed);
+    return { cards };
+  }
+
   const summaryAndCards = missingEntries.length
     ? `{"summary":"synthèse organisée des notions essentielles","difficulties":"markdown : par matière, ce qui ne va pas — pièges fréquents, confusions, erreurs à éviter, points difficiles","flashcards":[{"source_lesson_id":1,"source_date":"AAAA-MM-JJ","learn":"notion apprise","front":"question","back":"réponse complète","hint":"indice","ai_commentary":"note pédagogique"}]}`
     : `{"summary":"synthèse organisée des notions essentielles","difficulties":"markdown : par matière, ce qui ne va pas — pièges fréquents, confusions, erreurs à éviter, points difficiles"}`;
@@ -1973,47 +2145,11 @@ ${cardRules}
   if (missingEntries.length) {
     const allowed = new Map(missingEntries.map((entry) => [`${entry.lesson_id}:${entry.date}`, entry]));
     const generated = Array.isArray(parsed?.flashcards) ? parsed.flashcards : [];
-    const byLesson = new Map();
-    for (const rawCard of generated) {
-      const lessonId = Number(rawCard?.source_lesson_id);
-      const date = String(rawCard?.source_date || "");
-      const entry = allowed.get(`${lessonId}:${date}`);
-      if (!entry) continue;
-      const card = normalizedCards([rawCard], entry.lesson_id, entry.date)[0];
-      card.source_date = entry.date;
-      if (!byLesson.has(entry.lesson_id)) byLesson.set(entry.lesson_id, []);
-      byLesson.get(entry.lesson_id).push(card);
-    }
-
-    for (const [lessonId, fresh] of byLesson) {
-      const chapter = selectedChapters.find((item) => Number(item.lesson_id) === lessonId);
-      if (!chapter) continue;
-      const previous = normalizeFlashcards(chapter.flashcards, chapter.lesson_id) || { cards: [] };
-      const seen = new Set(previous.cards.map((card) => String(card.front || "").trim().toLowerCase()));
-      const merged = [...previous.cards, ...fresh.filter((card) => {
-        const key = String(card.front || "").trim().toLowerCase();
-        if (!key || seen.has(key)) return false;
-        seen.add(key);
-        return true;
-      })];
-      await updateChapter(env, chapter.lesson_id, {
-        flashcards: JSON.stringify({ ...previous, cards: merged, generated_at: new Date().toISOString() }),
-      });
-      const selectedFresh = fresh.filter((card) => {
-        const key = String(card.front || "").trim().toLowerCase();
-        return key && !previous.cards.some((existing) =>
-          String(existing.front || "").trim().toLowerCase() === key
-        );
-      }).map((card) => ({
-        ...card,
-        source_lesson_id: Number(chapter.lesson_id),
-        source_lesson_name: chapter.lesson_name || "Chapitre",
-        source_date: card.source_date || entries.find((entry) => entry.lesson_id === Number(chapter.lesson_id))?.date || "",
-      }));
-      cardsByLesson.set(Number(chapter.lesson_id), [
-        ...(cardsByLesson.get(Number(chapter.lesson_id)) || []),
-        ...selectedFresh,
-      ]);
+    const selectedFresh = await mergeSynthesisFlashcards(env, selectedChapters, entries, generated, allowed);
+    for (const card of selectedFresh) {
+      const key = Number(card.source_lesson_id);
+      if (!cardsByLesson.has(key)) cardsByLesson.set(key, []);
+      cardsByLesson.get(key).push(card);
     }
   }
 
