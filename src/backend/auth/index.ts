@@ -34,7 +34,10 @@ export async function Auth(env, path, method, body, request) {
       });
 
       if (!response.ok) {
-        return { valid: false, reason: "auth_worker_error" };
+        // 404 de l'auth worker = jeton invalide/expiré/ip mismatch — refus
+        // définitif. Toute autre erreur = panne interne → les clients
+        // (iOS « rester connecté ») doivent pouvoir les distinguer.
+        return { valid: false, reason: response.status === 404 ? "token_invalid" : "auth_worker_error" };
       }
 
       const data = await response.json();
@@ -91,10 +94,15 @@ export async function Auth(env, path, method, body, request) {
         },
         body: JSON.stringify({ sessionId }),
       });
-      if (!response.ok) return { valid: false, reason: "auth_worker_error" };
+      if (!response.ok) {
+        // 404 = session expirée/révoquée → refus définitif ; le reste =
+        // panne worker → les clients gardent leur sessionId et réessaient.
+        return { valid: false, reason: response.status === 404 ? "session_expired" : "auth_worker_error" };
+      }
       const data = await response.json();
       return {
         valid: !!data?.jwt,
+        reason: data?.jwt ? undefined : "session_expired",
         jwt: data?.jwt,
         oneTimeToken: data?.oneTimeToken,
         username: data?.username,
