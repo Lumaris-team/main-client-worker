@@ -1193,27 +1193,30 @@ async function pedagogyContext(env, chapter) {
 // Interactive formats get an "activity" payload so frontends render the real
 // component and the feedback endpoint knows which component to judge.
 function normalizeFormattedQuestion(q, index, fallbackDifficulty = 3) {
-  const question = String(q?.question || "").trim();
+  // Clés tolérées : les modèles dévient parfois vers le français ou des
+  // synonymes — on normalise avant de valider.
+  const question = String(q?.question ?? q?.consigne ?? q?.enonce ?? q?.énoncé ?? q?.intitule ?? q?.intitulé ?? "").trim();
   if (!question) return null;
-  const rawFormat = String(q?.format || "").trim();
+  const rawFormat = String(q?.format ?? q?.type ?? q?.kind ?? q?.component ?? "").trim();
   const format = QUESTION_FORMATS.includes(rawFormat) ? rawFormat : "RichText";
   const interactive = INTERACTIVE_FORMATS.has(format);
+  const rawAnswer = q?.answer ?? q?.reponse ?? q?.réponse ?? q?.corrige ?? q?.corrigé;
   const answer = interactive
-    ? q?.answer
-    : (q?.answer && typeof q.answer === "object" ? JSON.stringify(q.answer) : String(q?.answer ?? "").trim());
+    ? rawAnswer
+    : (rawAnswer && typeof rawAnswer === "object" ? JSON.stringify(rawAnswer) : String(rawAnswer ?? "").trim());
   const answerIsEmpty = answer == null ||
     (typeof answer === "string" && !answer.trim()) ||
     (typeof answer === "object" && !Array.isArray(answer) && !Object.keys(answer).length);
   if (answerIsEmpty) return null;
-  const details = q?.details && typeof q.details === "object" && !Array.isArray(q.details) ? q.details : null;
+  const details = (q?.details ?? q?.payload ?? q?.data) && typeof (q?.details ?? q?.payload ?? q?.data) === "object" && !Array.isArray(q?.details ?? q?.payload ?? q?.data) ? (q?.details ?? q?.payload ?? q?.data) : null;
   const item: Record<string, any> = {
     id: `q${index + 1}`,
     format,
     question,
     answer,
-    explanation: String(q?.explanation || "").trim(),
-    hint: String(q?.hint || "").trim(),
-    difficulty: Math.max(1, Math.min(5, Math.round(Number(q?.difficulty) || fallbackDifficulty))),
+    explanation: String(q?.explanation ?? q?.correction ?? q?.explication ?? "").trim(),
+    hint: String(q?.hint ?? q?.indice ?? "").trim(),
+    difficulty: Math.max(1, Math.min(5, Math.round(Number(q?.difficulty ?? q?.difficulte) || fallbackDifficulty))),
     ...(details ? { details } : {}),
   };
   if (interactive) {
@@ -1867,19 +1870,37 @@ Règles :
 - Les réponses doivent être exactes selon les sources; n'invente aucune information.
 - source_date et source_lesson_id doivent correspondre à une séance listée dans le contenu.
 - JSON seulement, sans markdown autour du JSON.`;
-    const parsed = await aiJSON(env, `${prompt}\n\n=== COURS ===\n${source}`, 10000);
-    const exercises = Array.isArray(parsed?.exercises) ? parsed.exercises : [];
-    if (!String(parsed?.summary || "").trim() || !exercises.length) {
+    // Les clés tolérées couvrent les modèles qui répondent en français
+    // (« exercices », « resume »…) ou avec des synonymes.
+    const pickSynthesis = (parsed) => {
+      const summary = String(parsed?.summary ?? parsed?.resume ?? parsed?.synthese ?? parsed?.résumé ?? "").trim();
+      const difficulties = String(parsed?.difficulties ?? parsed?.difficultes ?? "").trim();
+      let exercises = parsed?.exercises ?? parsed?.exercices ?? parsed?.questions ?? parsed?.exercice;
+      if (exercises && !Array.isArray(exercises) && typeof exercises === "object") exercises = Object.values(exercises);
+      return { summary, difficulties, exercises: Array.isArray(exercises) ? exercises : [] };
+    };
+    let picked = pickSynthesis(await aiJSON(env, `${prompt}\n\n=== COURS ===\n${source}`, 10000));
+    if (!picked.summary || !picked.exercises.length) {
+      // JSON lisible mais forme invalide (clés FR, JSON tronqué) : une 2e
+      // passe compacte avec les clés exactes avant d'abandonner.
+      picked = pickSynthesis(await aiJSON(env,
+        `${prompt}\n\nRAPPEL STRICT : le JSON DOIT contenir EXACTEMENT les clés "summary" (string), "difficulties" (string) et "exercises" (tableau de 5 à 10 objets {"format","question","details","answer","hint","explanation","source_date","source_lesson_id"}). Réponds en JSON compact — si la synthèse est longue, raccourcis-la.\n\n=== COURS ===\n${source}`,
+        12000));
+    }
+    const { summary: summaryText, difficulties: difficultiesText, exercises } = picked;
+    if (!summaryText || !exercises.length) {
       throw new Error("L'IA n'a pas produit une synthèse et des exercices valides");
     }
     const normalizedExercises = exercises
       .map((exercise, index) => {
         const item = normalizeFormattedQuestion(exercise, index, 3);
         if (!item) return null;
+        const srcDate = exercise?.source_date ?? exercise?.date ?? exercise?.seance;
+        const srcLesson = exercise?.source_lesson_id ?? exercise?.lesson_id ?? exercise?.chapitre;
         return {
           ...item,
-          source_date: validDayKey(exercise?.source_date) ? exercise.source_date : "",
-          source_lesson_id: Number(exercise?.source_lesson_id) || 0,
+          source_date: validDayKey(srcDate) ? srcDate : "",
+          source_lesson_id: Number(srcLesson) || 0,
         };
       })
       .filter((exercise) => exercise.question && exercise.answer);
@@ -1892,8 +1913,8 @@ Règles :
       days,
       lessons: datedEntries,
       undated_count: undatedCount,
-      summary: String(parsed.summary).trim(),
-      difficulties: String(parsed.difficulties || "").trim(),
+      summary: summaryText,
+      difficulties: difficultiesText,
       exercises: normalizedExercises,
     };
   }
