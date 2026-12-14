@@ -65,6 +65,11 @@ const TASK_EXTRA_COLUMNS = [
   ["done_dates", "TEXT"],
   // Time-of-day slot: "morning" | "afternoon" | "allday" (NULL = unspecified).
   ["daypart", "TEXT"],
+  // Planned time window for the timetable view: "HH:MM-HH:MM" (range),
+  // "HH:MM" (start only) or a daypart keyword ("morning" | "afternoon" |
+  // "evening" | "allday"). NULL = unscheduled. On repeat rows it applies to
+  // every occurrence day.
+  ["slot", "TEXT"],
   // 0 = auto-created by the ED sync (AI-enriched) and pending user review —
   // hidden from normal lists until validated in the « Devoirs » queue.
   // NULL/1 = normal task. See ed-client-worker sync.ts.

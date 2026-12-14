@@ -101,7 +101,7 @@ async function withWorkspaceContext(env, prompt) {
 // maps to one of the four configurable contexts; unknown actions fall back
 // to "assistant".
 const AI_CONTEXTS = {
-  lesson: new Set(["course-plan", "course-section", "edit-course", "clean-lesson", "ai-fill", "chapter-visuals", "chapter-definitions"]),
+  lesson: new Set(["course-plan", "course-section", "edit-course", "clean-lesson", "import-image", "ai-fill", "chapter-visuals", "chapter-definitions"]),
   revision: new Set(["flashcards", "sync-flashcards", "review-status", "review-log", "learn", "learn-debrief", "synthesis", "sessions"]),
   exercise: new Set(["activities", "feedback", "test-report", "ai-comment", "session-start", "session-resume", "session-answer", "session-checkpoint", "session-finish", "session-save", "session-discard"]),
   assistant: new Set(["ask", "assistant", "transcribe"]),
@@ -2655,6 +2655,11 @@ async function cleanLesson(env, body) {
   if (!text) throw new Error("No text to clean");
   const instructions = String(body?.instructions || "").trim().slice(0, 2000);
   const source = String(body?.source || "import").slice(0, 40);
+  // Optional web-search mode chosen at import time — the AI worker owns the
+  // prompt wording and picks the provider-native search (Gemini grounding)
+  // or injects fetched web results for providers without one.
+  const webSearchRaw = String(body?.web_search || "").trim().toLowerCase();
+  const webSearch = ["spelling", "quick", "deep", "enrich"].includes(webSearchRaw) ? webSearchRaw : null;
   // Optional chapter/subject link — the frontend passes it when the import
   // happens inside a chapter so the AI knows the subject and its features.
   let subjCtx = "";
@@ -2688,10 +2693,56 @@ OUTPUT: return ONLY the cleaned lesson text — no commentary, no markdown fence
 === RAW TEXT ===
 ${clip(text, 30000)}`;
 
-  const cleaned = (await ai(env, prompt, 16000)) || "";
+  const cleaned = (await ai(env, prompt, 16000,
+    webSearch ? { webSearch, webSearchQuery: text.slice(0, 2000) } : null)) || "";
   const out = cleaned.trim();
   if (!out) throw new Error("AI returned an empty result");
   return { text: out, instructions_applied: !!instructions };
+}
+
+// Vision import: the student photographs/scans a lesson — a multimodal model
+// reads the image directly (no local OCR) and returns clean lesson Markdown.
+// The AI worker picks each provider's native image format: Gemini inline_data,
+// Groq Llama-4-Scout image_url, Workers AI vision models.
+async function importImageLesson(env, body) {
+  const data = String(body?.image || "").replace(/^data:[^;]+;base64,/, "").trim();
+  const mime = String(body?.mime || body?.mimeType || "image/jpeg").slice(0, 60);
+  if (!data || !/^image\//.test(mime)) throw new Error("Image manquante ou invalide");
+  if (data.length > 16 * 1024 * 1024) throw new Error("Image trop lourde (max ~12 Mo)");
+  const instructions = String(body?.instructions || "").trim().slice(0, 2000);
+  const source = String(body?.source || "image").slice(0, 40);
+  let subjCtx = "";
+  try {
+    const ch = body?.lesson_id ? await getChapter(env, body.lesson_id) : null;
+    subjCtx = await subjectContextLine(env, ch?.subject_id ?? body?.subject_id).catch(() => "");
+  } catch { /* best-effort */ }
+
+  const webSearchRaw = String(body?.web_search || "").trim().toLowerCase();
+  const webSearch = ["spelling", "quick", "deep", "enrich"].includes(webSearchRaw) ? webSearchRaw : null;
+
+  const prompt = `You are a meticulous lesson-content extractor.${subjCtx ? ` ${subjCtx}` : ""} The student provided an image of a lesson (${source}) — a photo, scan or screenshot. ANALYZE THE IMAGE VISUALLY; do not rely on OCR.
+
+YOUR JOB:
+1. Transcribe ALL readable content faithfully: text, exercises, formulas, tables, diagram labels, handwritten notes.
+2. Formulas and math → LaTeX (\\(...\\) inline, \\[...\\] display). Structure → clean Markdown (headings, lists, tables).
+3. If part of the image is illegible, mark it [illisible] instead of guessing.
+4. Do NOT invent content that isn't visible, do NOT summarize, do NOT translate.
+5. If additional instructions are provided, apply them.
+
+${instructions ? `ADDITIONAL INSTRUCTIONS FROM THE STUDENT:
+« ${instructions} »
+` : ""}
+OUTPUT: return ONLY the lesson content — no commentary, no markdown fences around the whole answer, no explanations.
+
+=== IMAGE ===`;
+
+  const out = (await ai(env, prompt, 16000, {
+    image: { data, mime },
+    ...(webSearch ? { webSearch, webSearchQuery: instructions || subjCtx || "lesson" } : {}),
+  })) || "";
+  const text = out.trim();
+  if (!text) throw new Error("AI returned an empty result");
+  return { text, instructions_applied: !!instructions };
 }
 
 // AI-assisted course edit: the student describes a problem/change in plain
@@ -3047,6 +3098,7 @@ export async function LearningFunction(env, subpath, method, body, sessionPayloa
       case "chapter-visuals": return await chapterVisuals(env, body?.lesson_id, { update: body?.update === true });
       case "chapter-definitions": return await chapterLexicon(env, body?.lesson_id);
       case "clean-lesson": return await cleanLesson(env, body);
+      case "import-image": return await importImageLesson(env, body);
       case "assistant": return await assistantAnswer(env, body);
       case "transcribe": {
         const res: any = await aiTranscribe(env, { audio: body?.audio, mime: body?.mime, lang: body?.lang });
