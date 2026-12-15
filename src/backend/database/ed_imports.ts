@@ -82,7 +82,11 @@ export async function storeEdTimetable(env, data) {
   // latter is what /session/full carries inside its debug wrapper.
   let payload = null;
   if (data?.semaineA && data?.semaineB) {
-    payload = data;
+    // Grille vide (sonde ED en échec côté worker) : ne pas écraser le
+    // dernier snapshot avec des semaines sans aucun cours.
+    const hasCourses = ["semaineA", "semaineB"].some((w) =>
+      Object.values<any>(data[w] || {}).some((l) => Array.isArray(l) && l.length > 0));
+    if (hasCourses) payload = data;
   } else {
     const raw = Array.isArray(data) ? data
       : Array.isArray(data?.data) ? data.data
