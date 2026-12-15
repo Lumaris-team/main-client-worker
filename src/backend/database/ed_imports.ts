@@ -27,6 +27,22 @@ async function ensureTable(db) {
 
 const MAX_PAYLOAD = 900_000; // stay under the D1 row size limit
 
+// Les noms de professeurs ne sont JAMAIS persistés en D1 (vie privée des
+// tiers) — champs identifiant l'enseignant retirés avant stockage.
+const TEACHER_KEY = /^(enseignant|professeur|teacher|formateur|personnel|auteur|author|created_by|id_auteur|id_author)$/i;
+function stripTeacherNames(value: any): any {
+  if (Array.isArray(value)) return value.map(stripTeacherNames);
+  if (value && typeof value === "object") {
+    const out: any = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (TEACHER_KEY.test(k)) continue;
+      out[k] = stripTeacherNames(v);
+    }
+    return out;
+  }
+  return value;
+}
+
 // body = the /session/full request body. Secrets (cookies, token, gtk) are
 // deliberately NOT stored — the trace keeps the informational payloads.
 export async function storeEdImport(env, body) {
@@ -38,8 +54,8 @@ export async function storeEdImport(env, body) {
     received_at: new Date().toISOString(),
     eleveId: body?.eleveId ?? null,
     has_token: Boolean(body?.token),
-    informations: body?.informations ?? body?.json ?? null,
-    payloads: body?.payloads ?? null,
+    informations: stripTeacherNames(body?.informations ?? body?.json ?? null),
+    payloads: stripTeacherNames(body?.payloads ?? null),
   };
   let payload = JSON.stringify(trace);
   if (payload.length > MAX_PAYLOAD) {
@@ -80,7 +96,7 @@ export async function storeEdTimetable(env, data) {
     await db.prepare(
       "INSERT INTO ed_timetable (id, payload, created_at) VALUES (1, ?, ?) " +
       "ON CONFLICT(id) DO UPDATE SET payload = excluded.payload, created_at = excluded.created_at"
-    ).bind(JSON.stringify(payload), new Date().toISOString()).run();
+    ).bind(JSON.stringify(stripTeacherNames(payload)), new Date().toISOString()).run();
     return { stored: true };
   } catch (e) {
     console.error("ed_timetable store failed:", e?.message);
