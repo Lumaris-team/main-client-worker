@@ -1233,7 +1233,7 @@ function normalizeFormattedQuestion(q, index, fallbackDifficulty = 3) {
   return item;
 }
 
-async function generateExerciseQuestions(env, chapter, count, difficulty, focus = null) {
+async function generateExerciseQuestions(env, chapter, count, difficulty, focus = null, method = "") {
   const source = truncate(courseOnlySource(chapter), 30000);
   if (!source) throw new Error("Ajoute le contenu du cours avant de lancer des exercices");
   // Optional linked chapter: exercises apply the lesson/method (e.g. a global
@@ -1253,6 +1253,13 @@ async function generateExerciseQuestions(env, chapter, count, difficulty, focus 
     ? `\n- DOCUMENT PLAUSIBLE (obligatoire) : invente UN document réaliste et crédible en français, en rapport avec le chapitre (affiche, annonce, menu, horaire, article de presse, encart publicitaire, formulaire, message, programme, tableau de résultats, recette, texte administratif…). Le document doit contenir des informations précises et exploitables (dates, prix, horaires, noms, chiffres, conditions, exceptions). Rédige-le en markdown (~1200-2000 caractères) et INTÈGRE-LE en entier dans le champ "question" de chacune des 2-3 questions de compréhension qui s'y rapportent — chaque question doit être auto-suffisante (l'élève ne voit qu'une question à la fois). Varie les angles : repérage d'information, inférence, calcul à partir des données, vocabulaire, intention de l'auteur, comparaison d'options. Le "answer" de ces questions doit citer l'information exacte du document.`
     : "";
   const pedagogy = await pedagogyContext(env, chapter);
+  // Cadre pédagogique de la méthode demandée (sessions « guided ») : les
+  // questions générées servent l'approche choisie (vrai/faux, texte à trous,
+  // rappel, socratique…) au lieu d'un chat libre.
+  const methodSpec = method ? LEARN_METHODS[method] : "";
+  const methodBlock = methodSpec && !String(methodSpec).startsWith("GENERATOR|")
+    ? `\n=== CADRE PÉDAGOGIQUE (méthode « ${method} » — chaque question doit servir cette approche) ===\n${methodSpec}\n- Adapte le "format" de chaque question à cette approche (ex. vrai/faux → TrueFalse, texte à trous → FillBlanks, rappel → questions courtes, rédaction → LongText).`
+    : "";
   const prompt = `Tu es un professeur expert. À partir exclusivement du cours ci-dessous, crée ${count} exercices courts en français, progressifs et adaptés à une difficulté ${difficulty}/5.
 Choisis pour chaque exercice le "format" d'affichage le plus adapté à la notion testée — varie les formats (ne fais pas que du texte libre). Chaque question doit être corrigible sans ambiguïté et couvrir une notion importante différente si possible.${focusRules}
 
@@ -1262,7 +1269,7 @@ Réponds uniquement en JSON strict :
 {"questions":[{"format":"<format>","question":"...","details":{...données du format, {} si inutile...},"answer":<réponse attendue>,"explanation":"correction expliquée brièvement","hint":"indice sans révéler la réponse","difficulty":1}]}
 Utilise une difficulté entière de 1 à 5. N'invente aucune information absente du cours.${docRules}
 
-${DIVERSITY_RULES}${pedagogy}
+${DIVERSITY_RULES}${pedagogy}${methodBlock}
 
 ${source}${focusBlock}`;
   const parseQuestions = (raw) => {
@@ -1372,6 +1379,11 @@ async function startLearningSession(env, body) {
       }))
       .filter((q) => q.question && q.answer);
     if (!questions.length) throw new Error("Les flashcards dues ne contiennent pas de question et réponse");
+  } else if (activityType === "guided") {
+    // Séances guidées = questions au format de la méthode choisie (fini le
+    // chat libre) — même moteur que les exercices, cadrage injecté.
+    const guidedCount = Math.max(4, Math.min(10, Math.round(Number(body?.count) || 8)));
+    questions = await generateExerciseQuestions(env, chapter, guidedCount, difficulty, null, method);
   }
 
   const id = crypto.randomUUID();
@@ -1593,10 +1605,13 @@ async function finishLearningSession(env, body) {
   const guidedHistory = session.activity_type === "guided" && Array.isArray(session.progress?.history)
     ? session.progress.history
     : [];
+  // Séances guided historiques = chat (transcript) ; les nouvelles ont des
+  // questions/réponses comme les exercices → scoring identique.
+  const guidedIsChat = guidedHistory.length > 0;
   if (!answers.length && !guidedHistory.length && session.activity_type !== "test") {
     throw new Error("There is no session activity to summarize");
   }
-  const transcript = session.activity_type === "guided"
+  const transcript = guidedIsChat
     ? guidedHistory.map((h) => `${h.role === "user" ? "Student" : "Tutor"}: ${String(h.content || "")}`).join("\n").slice(-12000)
     : answers.length ? answers.map((a, i) =>
       `${i + 1}. ${a.question}\nStudent: ${typeof a.answer === "string" ? a.answer : a.answer?.text || a.answer?.quality || JSON.stringify(a.answer)}\nExpected: ${JSON.stringify(a.expected)}\nFeedback: ${a.feedback}`
@@ -1615,23 +1630,23 @@ ${transcript}`;
   const summary = String(parsed?.summary || "").trim();
   if (!summary) throw new Error("L’IA n’a pas produit de bilan de séance valide");
   const parsedScore = typeof parsed?.score === "number" ? parsed.score : Number.NaN;
-  if (session.activity_type === "guided" &&
+  if (guidedIsChat &&
       (!Number.isFinite(parsedScore) || parsedScore < 0 || parsedScore > 100)) {
     throw new Error("L’IA n’a pas produit de score de maîtrise valide");
   }
-  const questionCount = session.activity_type === "guided"
+  const questionCount = guidedIsChat
     ? guidedHistory.filter((h) => h.role === "user").length
     : session.content?.questions?.length || answers.length;
   const finalAnswers = new Map();
-  if (session.activity_type !== "guided") {
+  if (!guidedIsChat) {
     for (const answer of answers) finalAnswers.set(answer.question_id, answer);
   }
-  const score = session.activity_type === "guided"
+  const score = guidedIsChat
     ? Math.round(parsedScore)
     : questionCount
       ? Math.round([...finalAnswers.values()].reduce((sum, item) => sum + (Number(item.score) || 0), 0) / questionCount)
       : 0;
-  const correctCount = session.activity_type === "guided"
+  const correctCount = guidedIsChat
     ? Math.round(questionCount * score / 100)
     : session.activity_type === "test"
       ? [...finalAnswers.values()].filter((item) => item.correct).length
