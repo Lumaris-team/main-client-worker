@@ -2040,7 +2040,7 @@ Règles :
           source_lesson_id: Number(srcLesson) || 0,
         };
       })
-      .filter((exercise) => exercise.question && exercise.answer);
+      .filter((exercise: any) => exercise?.question && exercise?.answer);
     if (!normalizedExercises.length) throw new Error("L'IA n'a pas produit d'exercices utilisables");
     return {
       method: "global_synthesis",
