@@ -77,6 +77,37 @@ const QUESTION_FORMAT_SPEC = `Each question MUST declare "format" — the displa
 - Flashcard: details {"front":"...","back":"..."} — answer {"grade":"known|review"}
 For interactive formats "answer" is the expected answer OBJECT shown above; for display formats it is the expected answer as a plain string.`;
 
+// Formats whose expected answer is fully structured → graded locally with
+// zero latency (exact comparison, no AI call). Everything else — free-text
+// inputs, numeric/code input, audio, drawing, self-graded flashcards, error
+// correction, and the display formats whose answer is a plain string — still
+// needs the AI tutor and therefore keeps its correction latency.
+const INSTANT_FORMATS = new Set([
+  "SingleChoice", "MultipleChoice", "TrueFalse", "FillBlanks", "MatchingPairs",
+  "DragSort", "OrderingExercise", "CategorySort", "TableCompletion",
+  "TimelineBuilder", "ProofBuilder", "ImageLabeling", "HotspotSelection",
+  "GraphPlotter", "DiagramBuilder",
+]);
+
+// Restricted format spec used when the user disables keyboard-input questions:
+// every generated question must be instantly correctable, with the expected
+// answer, hint and explanation fully determined at creation time.
+const INSTANT_FORMAT_SPEC = `Each question MUST declare "format" — ONLY one of these instantly-gradable formats — plus "question" (the prompt, markdown allowed) and "details" (format-specific data, {} when unused):
+- SingleChoice/MultipleChoice: details {"options":["..."]} — answer {"index":n} / {"indexes":[n,...]}
+- TrueFalse: details {"statement":"...","justification":false} — answer {"value":true|false} — NEVER ask a written justification
+- FillBlanks: prompt contains ___ blanks — answer {"blanks":["..."]}
+- MatchingPairs (relier): details {"left":["..."],"right":["..."]} — answer {"pairs":[[leftIdx,rightIdx],...]}
+- OrderingExercise/DragSort: details {"items":["..."]} — answer {"order":[indices in correct order]}
+- CategorySort: details {"items":["..."],"categories":["..."]} — answer {"assignment":[categoryIndex per item]}
+- TableCompletion (tableau): details {"headers":["..."],"rows":[["...",null,...]]} — answer {"cells":[[row,col,value],...]}
+- TimelineBuilder: details {"events":[{"label":"...","date":"..."}]} — answer {"order":[eventIndexes]}
+- ProofBuilder: details {"steps":["..."],"premises":["..."]} — answer {"order":[stepIndexes]}
+- ImageLabeling: details {"image":"...","labels":["..."]} — answer {"regions":["..."]}
+- HotspotSelection: details {"image":"...","points":[{"x":0-1,"y":0-1,"label":"..."}]} — answer {"selected":[pointIndexes]}
+- GraphPlotter: details {"xLabel":"...","yLabel":"..."} — answer {"points":[[x,y]]}
+- DiagramBuilder: details {"nodes":["..."]} — answer {"edges":[[from,to]]}
+For these formats "answer" is the expected answer OBJECT shown above — it MUST be complete and unambiguous: the correction is computed instantly by exact comparison when the student answers, with no AI re-read.`;
+
 // ---------- helpers ----------
 
 // Chapter Q&A is persisted as one conversation per chapter
@@ -1233,7 +1264,164 @@ function normalizeFormattedQuestion(q, index, fallbackDifficulty = 3) {
   return item;
 }
 
-async function generateExerciseQuestions(env, chapter, count, difficulty, focus = null, method = "") {
+// ---------- instant (AI-free) correction ----------
+// Deterministic grading for INSTANT_FORMATS: compares the student's structured
+// answer to the expected one computed at generation time. Returns null when the
+// shape is unusable so the caller can fall back to the AI feedback path.
+
+function normAnswerText(v) {
+  return String(v ?? "")
+    .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase().replace(/\s+/g, " ").trim();
+}
+
+function objOf(v) {
+  return v && typeof v === "object" && !Array.isArray(v) ? v : {};
+}
+
+function arrOf(v) {
+  return Array.isArray(v) ? v : [];
+}
+
+function idxSet(v) {
+  return new Set(arrOf(v).map((x) => Number(x)).filter((n) => Number.isInteger(n)));
+}
+
+function setEq(a, b) {
+  return a.size === b.size && [...a].every((x) => b.has(x));
+}
+
+// Fraction of positions where two index arrays agree (0..1).
+function positionScore(expected, got) {
+  if (!expected.length || expected.length !== got.length) return 0;
+  let ok = 0;
+  for (let i = 0; i < expected.length; i++) {
+    if (expected[i] === got[i] || Number(expected[i]) === Number(got[i])) ok++;
+  }
+  return ok / expected.length;
+}
+
+// Fraction of expected pair keys ("a>b") present in the student's set.
+function keyedOverlap(expectedPairs, gotPairs, keyOf) {
+  const got = new Set(arrOf(gotPairs).map(keyOf));
+  let ok = 0;
+  for (const p of arrOf(expectedPairs)) if (got.has(keyOf(p))) ok++;
+  return arrOf(expectedPairs).length ? ok / arrOf(expectedPairs).length : 0;
+}
+
+function instantResult(correct, score, comment) {
+  return { correct, score, comment, hint: null };
+}
+
+function autoCorrect(component, expected, answer) {
+  const exp = objOf(expected);
+  const got = objOf(answer);
+  // Composite formats score partial credit; `correct` requires >= 70 %.
+  const composite = (frac, total, unit) => {
+    const score = Math.round(frac * 100);
+    const ok = Math.round(frac * total);
+    if (score >= 100) return instantResult(true, 100, "Correct !");
+    if (score >= 70) return instantResult(true, score, `Correct à ${score} % — ${ok}/${total} ${unit} exact(s).`);
+    return instantResult(false, score, `Incorrect — ${ok}/${total} ${unit} exact(s).`);
+  };
+  switch (component) {
+    case "SingleChoice": {
+      const e = Number(exp.index), g = Number(got.index ?? got.selected ?? got.value);
+      if (!Number.isInteger(e) || !Number.isInteger(g)) return null;
+      return instantResult(g === e, g === e ? 100 : 0, g === e ? "Correct !" : "Incorrect.");
+    }
+    case "MultipleChoice": {
+      const e = idxSet(exp.indexes ?? exp.index), g = idxSet(got.indexes ?? got.index ?? got.selected);
+      if (!e.size || !g.size) return null;
+      const ok = setEq(e, g);
+      return instantResult(ok, ok ? 100 : 0, ok ? "Correct !" : "Incorrect — vérifie ta sélection.");
+    }
+    case "TrueFalse": {
+      const gRaw = got.value ?? got.answer;
+      if (gRaw == null) return null;
+      const e = exp.value === true || exp.value === "true";
+      const g = gRaw === true || gRaw === "true";
+      if (g !== e) return instantResult(false, 0, "Incorrect.");
+      const needsJustif = typeof exp.justification === "string" && !!exp.justification.trim();
+      const hasJustif = typeof got.justification === "string" && !!got.justification.trim();
+      if (needsJustif && !hasJustif) return instantResult(true, 60, "Valeur correcte, mais la justification était demandée.");
+      return instantResult(true, 100, "Correct !");
+    }
+    case "FillBlanks": {
+      const eb = arrOf(exp.blanks), gb = arrOf(got.blanks);
+      if (!eb.length || eb.length !== gb.length) return null;
+      const norm = (v) => normAnswerText(objOf(v).answer ?? objOf(v).text ?? v);
+      const frac = eb.filter((b, i) => norm(b) === norm(gb[i])).length / eb.length;
+      return composite(frac, eb.length, "vide(s) juste(s)");
+    }
+    case "MatchingPairs": {
+      const key = (p) => `${objOf(p).left ?? objOf(p).l ?? arrOf(p)[0]}>${objOf(p).right ?? objOf(p).r ?? arrOf(p)[1]}`;
+      const frac = keyedOverlap(exp.pairs, got.pairs, key);
+      const total = arrOf(exp.pairs).length;
+      if (!total) return null;
+      return composite(frac, total, "paire(s) juste(s)");
+    }
+    case "DragSort":
+    case "OrderingExercise":
+    case "TimelineBuilder":
+    case "ProofBuilder": {
+      const e = arrOf(exp.order), g = arrOf(got.order);
+      if (!e.length || e.length !== g.length) return null;
+      return composite(positionScore(e, g), e.length, "élément(s) bien placé(s)");
+    }
+    case "CategorySort": {
+      const e = arrOf(exp.assignment), g = arrOf(got.assignment);
+      if (!e.length || e.length !== g.length) return null;
+      return composite(positionScore(e, g), e.length, "élément(s) bien classé(s)");
+    }
+    case "TableCompletion": {
+      const ec = arrOf(exp.cells);
+      if (!ec.length) return null;
+      const cellKey = (c) => `${objOf(c).row ?? objOf(c).r ?? arrOf(c)[0]}:${objOf(c).col ?? objOf(c).c ?? arrOf(c)[1]}`;
+      const cellVal = (c) => normAnswerText(objOf(c).value ?? objOf(c).v ?? arrOf(c)[2]);
+      const gotMap = new Map(arrOf(got.cells).map((c) => [cellKey(c), cellVal(c)]));
+      const frac = ec.filter((c) => gotMap.get(cellKey(c)) === cellVal(c)).length / ec.length;
+      return composite(frac, ec.length, "case(s) juste(s)");
+    }
+    case "ImageLabeling": {
+      const e = arrOf(exp.regions), g = arrOf(got.regions);
+      if (!e.length || e.length !== g.length) return null;
+      const frac = e.filter((r, i) => normAnswerText(r) === normAnswerText(g[i])).length / e.length;
+      return composite(frac, e.length, "étiquette(s) juste(s)");
+    }
+    case "HotspotSelection": {
+      const e = idxSet(exp.selected), g = idxSet(got.selected);
+      if (!e.size || !g.size) return null;
+      const ok = setEq(e, g);
+      return instantResult(ok, ok ? 100 : 0, ok ? "Correct !" : "Incorrect — vérifie ta sélection.");
+    }
+    case "GraphPlotter": {
+      const ep = arrOf(exp.points ?? exp.expected).map((p) => arrOf(p).map(Number));
+      const gp = arrOf(got.points).map((p) => arrOf(p).map(Number));
+      if (!ep.length || !gp.length) return null;
+      const near = (a, b) => Math.abs(a[0] - b[0]) <= 0.05 && Math.abs(a[1] - b[1]) <= 0.05;
+      const unused = [...gp];
+      let ok = 0;
+      for (const p of ep) {
+        const i = unused.findIndex((q) => near(p, q));
+        if (i >= 0) { unused.splice(i, 1); ok++; }
+      }
+      const frac = ok / ep.length;
+      return composite(frac, ep.length, "point(s) exact(s)");
+    }
+    case "DiagramBuilder": {
+      const key = (p) => `${p?.from ?? arrOf(p)[0]}>${p?.to ?? arrOf(p)[1]}`;
+      const frac = keyedOverlap(exp.edges, got.edges, key);
+      const total = arrOf(exp.edges).length;
+      if (!total) return null;
+      return composite(frac, total, "liaison(s) juste(s)");
+    }
+    default:
+      return null;
+  }
+}
+
+async function generateExerciseQuestions(env, chapter, count, difficulty, focus = null, method = "", instantOnly = false) {
   const source = truncate(courseOnlySource(chapter), 30000);
   if (!source) throw new Error("Ajoute le contenu du cours avant de lancer des exercices");
   // Optional linked chapter: exercises apply the lesson/method (e.g. a global
@@ -1243,14 +1431,19 @@ async function generateExerciseQuestions(env, chapter, count, difficulty, focus 
     ? `\n\n=== CHAPITRE CIBLÉ (appliquer la leçon/le cadre méthodologique sur ce chapitre) ===\nChapitre ciblé : ${focus.name || ""}\n${truncate(focus.course, 20000)}`
     : "";
   const focusRules = focus?.course
-    ? `\n- Au moins 2 exercices DOIVENT être des tâches de rédaction (format LongTextInput) demandant à l'élève de rédiger un paragraphe complet (ou une réponse structurée) appliquant la méthode/le cadre au chapitre ciblé — pas une simple définition. Le "answer" attendu décrit les éléments qu'un bon paragraphe doit contenir.`
+    ? instantOnly
+      ? `\n- Au moins 2 exercices DOIVENT appliquer la méthode/le cadre au chapitre ciblé via des formats de manipulation (TableCompletion, CategorySort, OrderingExercise, MatchingPairs, FillBlanks…) — JAMAIS de rédaction libre.`
+      : `\n- Au moins 2 exercices DOIVENT être des tâches de rédaction (format LongTextInput) demandant à l'élève de rédiger un paragraphe complet (ou une réponse structurée) appliquant la méthode/le cadre au chapitre ciblé — pas une simple définition. Le "answer" attendu décrit les éléments qu'un bon paragraphe doit contenir.`
     : "";
   // Occasional plausible-document block: invent ONE realistic French document
   // tied to the chapter, then ask 2-3 comprehension questions on it. Each
   // question embeds the document so it stays self-contained.
   const wantDocument = count >= 5 && Math.random() < 0.4;
   const docRules = wantDocument
-    ? `\n- DOCUMENT PLAUSIBLE (obligatoire) : invente UN document réaliste et crédible en français, en rapport avec le chapitre (affiche, annonce, menu, horaire, article de presse, encart publicitaire, formulaire, message, programme, tableau de résultats, recette, texte administratif…). Le document doit contenir des informations précises et exploitables (dates, prix, horaires, noms, chiffres, conditions, exceptions). Rédige-le en markdown (~1200-2000 caractères) et INTÈGRE-LE en entier dans le champ "question" de chacune des 2-3 questions de compréhension qui s'y rapportent — chaque question doit être auto-suffisante (l'élève ne voit qu'une question à la fois). Varie les angles : repérage d'information, inférence, calcul à partir des données, vocabulaire, intention de l'auteur, comparaison d'options. Le "answer" de ces questions doit citer l'information exacte du document.`
+    ? `\n- DOCUMENT PLAUSIBLE (obligatoire) : invente UN document réaliste et crédible en français, en rapport avec le chapitre (affiche, annonce, menu, horaire, article de presse, encart publicitaire, formulaire, message, programme, tableau de résultats, recette, texte administratif…). Le document doit contenir des informations précises et exploitables (dates, prix, horaires, noms, chiffres, conditions, exceptions). Rédige-le en markdown (~1200-2000 caractères) et INTÈGRE-LE en entier dans le champ "question" de chacune des 2-3 questions de compréhension qui s'y rapportent — chaque question doit être auto-suffisante (l'élève ne voit qu'une question à la fois). Varie les angles : repérage d'information, inférence, calcul à partir des données, vocabulaire, intention de l'auteur, comparaison d'options. Le "answer" de ces questions doit citer l'information exacte du document.${instantOnly ? " Utilise UNIQUEMENT des formats instantanés pour ces questions (SingleChoice, MultipleChoice, TrueFalse, FillBlanks, TableCompletion…)." : ""}`
+    : "";
+  const instantBan = instantOnly
+    ? `\n- INTERDICTION ABSOLUE : aucune question à saisie libre — pas de ShortTextInput, LongTextInput, NumberInput, MathInput, CodeInput, ErrorCorrection, AudioRecorder, AudioPlayer, DrawingBoard, Flashcard, ni RichText/BigText/DataTable/Image. Chaque "answer" doit être un objet structuré corrigible instantanément.`
     : "";
   const pedagogy = await pedagogyContext(env, chapter);
   // Cadre pédagogique de la méthode demandée (sessions « guided ») : les
@@ -1263,7 +1456,7 @@ async function generateExerciseQuestions(env, chapter, count, difficulty, focus 
   const prompt = `Tu es un professeur expert. À partir exclusivement du cours ci-dessous, crée ${count} exercices courts en français, progressifs et adaptés à une difficulté ${difficulty}/5.
 Choisis pour chaque exercice le "format" d'affichage le plus adapté à la notion testée — varie les formats (ne fais pas que du texte libre). Chaque question doit être corrigible sans ambiguïté et couvrir une notion importante différente si possible.${focusRules}
 
-${QUESTION_FORMAT_SPEC}
+${instantOnly ? INSTANT_FORMAT_SPEC : QUESTION_FORMAT_SPEC}${instantBan}
 
 Réponds uniquement en JSON strict :
 {"questions":[{"format":"<format>","question":"...","details":{...données du format, {} si inutile...},"answer":<réponse attendue>,"explanation":"correction expliquée brièvement","hint":"indice sans révéler la réponse","difficulty":1}]}
@@ -1277,7 +1470,7 @@ ${source}${focusBlock}`;
     if (!Array.isArray(parsed?.questions) || !parsed.questions.length) return null;
     const questions = parsed.questions.slice(0, count)
       .map((q, index) => normalizeFormattedQuestion(q, index, difficulty))
-      .filter(Boolean);
+      .filter((q) => q && (!instantOnly || INSTANT_FORMATS.has(q.format)));
     return questions.length ? questions : null;
   };
   let questions = parseQuestions(await ai(env, prompt, wantDocument ? 11000 : 8000));
@@ -1302,6 +1495,9 @@ async function startLearningSession(env, body) {
     throw new Error("Unknown learning activity");
   }
   const method = String(body?.method || activityType);
+  // keyboard_input === false → only instantly-gradable formats, corrected
+  // locally with zero AI latency (answers/hints/explanations precomputed).
+  const instantOnly = body?.keyboard_input === false;
 
   // Optional linked chapter (focus_lesson_id): exercises apply this lesson —
   // typically a global method lesson — to that chapter's content. The session
@@ -1337,7 +1533,7 @@ async function startLearningSession(env, body) {
   let exerciseCount = 0;
   if (activityType === "exercise") {
     exerciseCount = Math.max(4, Math.min(12, Math.round(Number(body?.count) || 6)));
-    questions = await generateExerciseQuestions(env, chapter, exerciseCount, difficulty, focusChapter);
+    questions = await generateExerciseQuestions(env, chapter, exerciseCount, difficulty, focusChapter, "", instantOnly);
   } else if (activityType === "test") {
     let tests: Record<string, any> = {};
     try {
@@ -1358,6 +1554,12 @@ async function startLearningSession(env, body) {
       difficulty: Math.max(1, Math.min(5, Number(activity?.difficulty) || difficulty)),
       activity,
     })).filter((q) => q.question && q.answer !== undefined);
+    if (instantOnly) {
+      questions = questions.filter((q) => INSTANT_FORMATS.has(q.activity?.component));
+      if (!questions.length) {
+        throw new Error("Les activités de ce chapitre sont toutes à saisie libre — régénère-les sans saisie clavier pour un examen à correction instantanée");
+      }
+    }
     if (!questions.length) throw new Error("Les activités ne contiennent pas de correction exploitable");
   } else if (activityType === "review") {
     const cards = parseFlashcards(chapter);
@@ -1383,7 +1585,7 @@ async function startLearningSession(env, body) {
     // Séances guidées = questions au format de la méthode choisie (fini le
     // chat libre) — même moteur que les exercices, cadrage injecté.
     const guidedCount = Math.max(4, Math.min(10, Math.round(Number(body?.count) || 8)));
-    questions = await generateExerciseQuestions(env, chapter, guidedCount, difficulty, null, method);
+    questions = await generateExerciseQuestions(env, chapter, guidedCount, difficulty, null, method, instantOnly);
   }
 
   const id = crypto.randomUUID();
@@ -1395,6 +1597,7 @@ async function startLearningSession(env, body) {
       options: {
         notation: Math.max(1, Math.min(100, Number(body?.notation) || 20)),
         max_minutes: body?.max_minutes ? Math.max(1, Math.min(600, Number(body.max_minutes) || 60)) : null,
+        ...(instantOnly ? { instant_correction: true } : {}),
       },
     } : {}),
     ...(activityType === "exercise" ? {
@@ -1403,8 +1606,10 @@ async function startLearningSession(env, body) {
         difficulty,
         max_minutes: body?.max_minutes ? Math.max(1, Math.min(600, Number(body.max_minutes) || 60)) : null,
         ...(focusChapter ? { focus_lesson_id: focusChapter.id, focus_lesson_name: focusChapter.name } : {}),
+        ...(instantOnly ? { instant_correction: true } : {}),
       },
     } : {}),
+    ...(activityType === "guided" && instantOnly ? { options: { instant_correction: true } } : {}),
   };
   const progress = {
     queue: questions.map((q) => q.id),
@@ -1496,19 +1701,33 @@ async function answerLearningSession(env, body) {
       hint: quality < 4 ? question.hint || null : null,
     };
   } else {
-    if (!env.AI_CLIENT) throw new Error("AI_CLIENT service binding is not configured");
+    const instant = session.content?.options?.instant_correction === true;
+    if (!env.AI_CLIENT && !instant) throw new Error("AI_CLIENT service binding is not configured");
     const answer = body?.answer;
     const answerIsEmpty = answer == null ||
       (typeof answer === "string" && !answer.trim()) ||
       (typeof answer === "object" && !Array.isArray(answer) && !Object.keys(answer).length);
     if (answerIsEmpty) throw new Error("answer is required");
-    result = await feedback(env, {
-      component: question.activity?.component || "exercise",
-      instruction: question.question,
-      expected: question.answer,
-      answer,
-      context: question.explanation,
-    });
+    // Sessions created without keyboard-input questions carry fully precomputed
+    // answers → grade locally, zero AI latency. Fall back to the AI tutor only
+    // if the submitted shape can't be compared deterministically.
+    const instantResult = instant
+      ? autoCorrect(question.activity?.component || question.format || "", question.answer, answer)
+      : null;
+    if (instantResult) {
+      result = {
+        ...instantResult,
+        hint: instantResult.correct ? null : (question.hint || null),
+      };
+    } else {
+      result = await feedback(env, {
+        component: question.activity?.component || "exercise",
+        instruction: question.question,
+        expected: question.answer,
+        answer,
+        context: question.explanation,
+      });
+    }
   }
 
   const correct = !!result.correct;
@@ -2249,6 +2468,9 @@ async function activities(env, body) {
   if (!ch) throw new Error("Chapter not found");
   const source = truncate(chapterSource(ch), 35000);
   if (!source.trim()) throw new Error("No content for activities");
+  // keyboard_input === false → activity bank made only of instantly-gradable
+  // formats so exams built from it correct with zero AI latency.
+  const instantOnly = body?.keyboard_input === false;
 
   // Optional linked chapter: the activities apply this lesson (typically a
   // global method lesson) to that chapter — paragraph-writing tasks included.
@@ -2262,7 +2484,9 @@ async function activities(env, body) {
     ? `\n\n=== CHAPITRE CIBLÉ (appliquer la leçon/le cadre méthodologique sur ce chapitre) ===\nChapitre ciblé : ${focusChapter.name || ""}\n${truncate(focusChapter.course, 20000)}`
     : "";
   const focusRules = focusChapter?.course
-    ? `\n- Au moins 2 activités DOIVENT être des tâches de rédaction (component LongTextInput) demandant de rédiger un paragraphe complet appliquant la méthode/le cadre au chapitre ciblé — le "answer" décrit les éléments attendus d'un bon paragraphe.`
+    ? instantOnly
+      ? `\n- Au moins 2 activités DOIVENT appliquer la méthode/le cadre au chapitre ciblé via des formats de manipulation (TableCompletion, CategorySort, OrderingExercise, MatchingPairs, FillBlanks…) — JAMAIS de rédaction libre.`
+      : `\n- Au moins 2 activités DOIVENT être des tâches de rédaction (component LongTextInput) demandant de rédiger un paragraphe complet appliquant la méthode/le cadre au chapitre ciblé — le "answer" décrit les éléments attendus d'un bon paragraphe.`
     : "";
 
   const count = Math.min(Math.max(Number(body?.count) || 8, 4), 20);
@@ -2274,7 +2498,10 @@ async function activities(env, body) {
     ? `\n- PLAUSIBLE DOCUMENT (mandatory): invent ONE realistic, credible French document related to the chapter (poster, announcement, menu, schedule, news article, advert, form, message, program, results table, recipe, administrative text…). It MUST contain precise exploitable information (dates, prices, times, names, figures, conditions, exceptions). Write it in markdown (~1200-2000 chars) and EMBED it in full inside the "instruction" (or "payload") of EACH of the 2-3 document-comprehension activities — every activity is shown alone, so it must be self-contained. Vary the angles: information spotting, inference, calculation from the data, vocabulary, author intent, comparing options. Prefer INTERACTIVE components for these (SingleChoice, MultipleChoice, TrueFalse, FillBlanks, TableCompletion…) and make "answer" cite the exact document information.`
     : "";
   const pedagogy = await pedagogyContext(env, ch);
-  const prompt = `You are an expert pedagogy engine. From the course material below, design ${count} learning activities that test understanding progressively (easy → hard), using VARIED component types chosen for each section's content.${focusRules}${docRules}
+  const instantRule = instantOnly
+    ? `\n- ONLY these components are allowed (every answer must be a structured object graded by exact comparison — NO free-text/keyboard input): ${[...INSTANT_FORMATS].join(", ")}. INTERDIT: ShortTextInput, LongTextInput, NumberInput, MathInput, CodeInput, ErrorCorrection, AudioRecorder, AudioPlayer, DrawingBoard, Flashcard.`
+    : "";
+  const prompt = `You are an expert pedagogy engine. From the course material below, design ${count} learning activities that test understanding progressively (easy → hard), using VARIED component types chosen for each section's content.${focusRules}${docRules}${instantRule}
 
 ${ACTIVITY_SPEC}
 
@@ -2301,12 +2528,14 @@ ${DIVERSITY_RULES}${pedagogy}`;
   };
 
   let list = parseList(await ai(env, `${prompt}\n\n=== COURSE ===\n${source}${focusBlock}`, wantDocument ? 11000 : 8000));
-  if (!list) throw new Error("AI did not return valid activities");
+  if (instantOnly && list) list = list.filter((a) => INSTANT_FORMATS.has(a?.component || a?.format));
+  if (!list?.length) throw new Error("AI did not return valid activities");
 
   // Homogeneous output → one corrective retry, keep the more varied result.
   if (tooHomogeneous(list, (a) => a?.component)) {
     const retry = parseList(await ai(env, `${prompt}\n\n=== COURSE ===\n${source}${focusBlock}\n\nREMINDER: your previous draft used too few distinct components. You MUST use at least 4 different components and no component may exceed ~30% of the set.`, wantDocument ? 11000 : 8000));
-    if (retry?.length && moreVaried(retry, list, (a) => a?.component)) list = retry;
+    const retryFiltered = instantOnly && retry ? retry.filter((a) => INSTANT_FORMATS.has(a?.component || a?.format)) : retry;
+    if (retryFiltered?.length && moreVaried(retryFiltered, list, (a) => a?.component)) list = retryFiltered;
   }
 
   const payload = {
