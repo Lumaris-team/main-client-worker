@@ -177,11 +177,16 @@ async function fastAI(env, prompt, maxTokens = 1500, conv = null) {
 // Appel IA + parsing JSON tolérant : si la 1re réponse est inexploitable
 // (tronquée ou malformée), une 2e passe demande un JSON compact.
 async function aiJSON(env, prompt, maxTokens = 8000) {
-  let parsed = extractJSON(await ai(env, prompt, maxTokens));
+  let raw = await ai(env, prompt, maxTokens);
+  let parsed = extractJSON(raw);
   if (parsed == null) {
-    parsed = extractJSON(await ai(env,
+    raw = await ai(env,
       `${prompt}\n\nRAPPEL FINAL : réponds UNIQUEMENT avec le JSON demandé — compact, sans markdown, sans texte avant/après. Si la réponse risque d'être longue, raccourcis le résumé.`
-    , Math.min(maxTokens + 2000, 12000)));
+    , Math.min(maxTokens + 2000, 12000));
+    parsed = extractJSON(raw);
+  }
+  if (parsed == null) {
+    console.warn(`aiJSON: unparseable AI response (${String(raw || "").length} chars): ${String(raw || "").slice(0, 300)}`);
   }
   return parsed;
 }
@@ -2153,17 +2158,28 @@ Règles :
 - "difficulties" est OBLIGATOIRE : un récapitulatif PAR MATIÈRE (utilise le nom de la matière en titre) de ce qui ne va pas — pièges classiques, confusions entre notions, erreurs fréquentes, points difficiles à retenir. Basé sur les cours uniquement, sans inventer.
 - Le plan couvre toutes les dates et matières présentes; n'invente aucune information.
 - JSON seulement, sans markdown autour du JSON.`;
-    const parsed = await aiJSON(env, `${prompt}\n\n=== COURS ===\n${source}`, 8000);
-    const summary = String(parsed?.summary ?? parsed?.resume ?? parsed?.synthese ?? parsed?.résumé ?? "").trim();
-    const difficulties = String(parsed?.difficulties ?? parsed?.difficultes ?? "").trim();
-    let plan = parsed?.plan ?? parsed?.exercises_plan ?? parsed?.exercices_plan ?? parsed?.exercises ?? parsed?.exercices;
-    if (plan && !Array.isArray(plan) && typeof plan === "object") plan = Object.values(plan);
-    const cleanPlan = (Array.isArray(plan) ? plan : []).map((it: any) => ({
-      format: String(it?.format ?? it?.type ?? it?.component ?? "").trim(),
-      question: String(it?.question ?? it?.consigne ?? it?.enonce ?? it?.énoncé ?? "").trim(),
-      source_date: validDayKey(it?.source_date ?? it?.date) ? String(it.source_date ?? it.date) : "",
-      source_lesson_id: Number(it?.source_lesson_id ?? it?.lesson_id ?? it?.chapitre) || 0,
-    })).filter((it: any) => it.question);
+    const pickPlan = (parsed) => {
+      const summary = String(parsed?.summary ?? parsed?.resume ?? parsed?.synthese ?? parsed?.résumé ?? "").trim();
+      const difficulties = String(parsed?.difficulties ?? parsed?.difficultes ?? "").trim();
+      let plan = parsed?.plan ?? parsed?.exercises_plan ?? parsed?.exercices_plan ?? parsed?.exercises ?? parsed?.exercices;
+      if (plan && !Array.isArray(plan) && typeof plan === "object") plan = Object.values(plan);
+      const cleanPlan = (Array.isArray(plan) ? plan : []).map((it: any) => ({
+        format: String(it?.format ?? it?.type ?? it?.component ?? "").trim(),
+        question: String(it?.question ?? it?.consigne ?? it?.enonce ?? it?.énoncé ?? it?.title ?? it?.prompt ?? it?.intitule ?? it?.intitulé ?? "").trim(),
+        source_date: validDayKey(it?.source_date ?? it?.date) ? String(it.source_date ?? it.date) : "",
+        source_lesson_id: Number(it?.source_lesson_id ?? it?.lesson_id ?? it?.chapitre) || 0,
+      })).filter((it: any) => it.question);
+      return { summary, difficulties, cleanPlan };
+    };
+    let picked = pickPlan(await aiJSON(env, `${prompt}\n\n=== COURS ===\n${source}`, 8000));
+    if (!picked.summary || !picked.cleanPlan.length) {
+      // JSON lu mais forme invalide (clés FR, plan mal nommé, JSON tronqué) :
+      // une 2e passe compacte avec les clés exactes avant d'abandonner.
+      picked = pickPlan(await aiJSON(env,
+        `${prompt}\n\nRAPPEL STRICT : le JSON DOIT contenir EXACTEMENT les clés "summary" (string), "difficulties" (string) et "plan" (tableau de 5 à 10 objets {"format","question","source_date","source_lesson_id"}). Réponds en JSON compact — si la synthèse est longue, raccourcis-la.\n\n=== COURS ===\n${source}`,
+        10000));
+    }
+    const { summary, difficulties, cleanPlan } = picked;
     if (!summary || !cleanPlan.length) throw new Error("L'IA n'a pas produit de synthèse valide");
     return {
       method: "global_synthesis", mode, from, through, days,
@@ -2304,14 +2320,23 @@ Règles :
 - "difficulties" est OBLIGATOIRE : un récapitulatif PAR MATIÈRE (nom de la matière en titre) de ce qui ne va pas — pièges classiques, confusions, erreurs fréquentes, points difficiles. Basé sur les cours uniquement, sans inventer.
 - N'invente aucune information.
 - JSON seulement, sans markdown autour du JSON.`;
-    const parsed = await aiJSON(env, `${prompt}\n\n=== COURS ===\n${source}`, 8000);
-    const summary = String(parsed?.summary ?? parsed?.resume ?? parsed?.synthese ?? parsed?.résumé ?? "").trim();
+    const pickSummary = (parsed) => ({
+      summary: String(parsed?.summary ?? parsed?.resume ?? parsed?.synthese ?? parsed?.résumé ?? "").trim(),
+      difficulties: String(parsed?.difficulties ?? parsed?.difficultes ?? "").trim(),
+    });
+    let picked = pickSummary(await aiJSON(env, `${prompt}\n\n=== COURS ===\n${source}`, 8000));
+    if (!picked.summary) {
+      picked = pickSummary(await aiJSON(env,
+        `${prompt}\n\nRAPPEL STRICT : le JSON DOIT contenir EXACTEMENT les clés "summary" (string) et "difficulties" (string). Réponds en JSON compact — si la synthèse est longue, raccourcis-la.\n\n=== COURS ===\n${source}`,
+        10000));
+    }
+    const { summary, difficulties } = picked;
     if (!summary) throw new Error("L'IA n'a pas produit de synthèse valide");
     return {
       method: "global_synthesis", mode, from, through, days,
       lessons: datedEntries, undated_count: undatedCount,
       summary,
-      difficulties: String(parsed?.difficulties ?? parsed?.difficultes ?? "").trim(),
+      difficulties,
       existing_cards: existingCards,
       missing: missingEntries.map(({ lesson_id, lesson_name, subject_name, date }) =>
         ({ lesson_id, lesson_name, subject_name, date })),
@@ -2366,8 +2391,14 @@ Règles :
 - N'invente aucune information.
 ${cardRules}
 - JSON seulement, sans markdown autour du JSON.`;
-  const parsed = await aiJSON(env, `${prompt}\n\n=== COURS ===\n${source}`, missingEntries.length ? 10000 : 5000);
-  if (!String(parsed?.summary || "").trim()) throw new Error("L'IA n'a pas produit de synthèse valide");
+  const pickLegacySummary = (p) => String(p?.summary ?? p?.resume ?? p?.synthese ?? p?.résumé ?? "").trim();
+  let parsed = await aiJSON(env, `${prompt}\n\n=== COURS ===\n${source}`, missingEntries.length ? 10000 : 5000);
+  if (!pickLegacySummary(parsed)) {
+    parsed = await aiJSON(env,
+      `${prompt}\n\nRAPPEL STRICT : le JSON DOIT contenir la clé "summary" (string non vide). Réponds en JSON compact — si la synthèse est longue, raccourcis-la.\n\n=== COURS ===\n${source}`,
+      missingEntries.length ? 12000 : 7000);
+  }
+  if (!pickLegacySummary(parsed)) throw new Error("L'IA n'a pas produit de synthèse valide");
 
   const cardsByLesson = new Map();
   for (const card of existingCards) {
@@ -2397,8 +2428,8 @@ ${cardRules}
     days,
     lessons: datedEntries,
     undated_count: undatedCount,
-    summary: String(parsed.summary).trim(),
-    difficulties: String(parsed.difficulties || "").trim(),
+    summary: pickLegacySummary(parsed),
+    difficulties: String(parsed?.difficulties ?? parsed?.difficultes ?? "").trim(),
     cards,
   };
 }
