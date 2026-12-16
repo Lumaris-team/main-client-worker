@@ -21,6 +21,7 @@ import { SubjectsFunction } from "./backend/database/subjects.js";
 import { DumpFunction } from "./backend/database/dump.js";
 import { ExportFunction, ImportFunction } from "./backend/database/transfer.js";
 import { LearningFunction } from "./backend/learning/index.js";
+import { QuizFunction } from "./backend/quiz/index.js";
 import { ToolsFunction } from "./backend/tools/index.js";
 import { StatsFunction } from "./backend/settings/stats.js";
 import { CustomizationFunction } from "./backend/settings/customization.js";
@@ -161,11 +162,17 @@ export default {
 
 
     if (url.pathname.startsWith("/api/")) {
+      // LumaQuiz internals: fetch/grade are only reachable through the
+      // service-binding hostname ("main-client-worker") — public traffic
+      // always arrives on the account workers.dev hostname, so this cannot
+      // be spoofed. fetch_key inside the quiz record authenticates each call.
+      const isQuizInternal = url.hostname === "main-client-worker" &&
+        (url.pathname === "/api/quiz/fetch" || url.pathname === "/api/quiz/grade");
       // Every data route requires a valid JWT in the Authorization header.
       // /api/auth/* are intentionally reachable without one (they bootstrap the login + token exchange).
       const authHeader = headers.get("Authorization") || "";
       const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : null;
-      const session = await verifySessionToken(env, bearer);
+      const session = isQuizInternal ? { valid: true, payload: {} } : await verifySessionToken(env, bearer);
       if (!session.valid) {
         return new Response(JSON.stringify({ error: "unauthorized", reason: session.reason }), {
           status: 401,
@@ -314,6 +321,9 @@ export default {
           resp = await TasksFunction(env, url.pathname.slice("/api/tasks/".length), method, body, session.payload);
         } else if (url.pathname === "/api/subjects" || url.pathname === "/api/subjects/" || url.pathname.startsWith("/api/subjects/")) {
           resp = await SubjectsFunction(env, url.pathname.slice("/api/subjects/".length), method, body);
+        } else if (url.pathname === "/api/quiz" || url.pathname === "/api/quiz/" || url.pathname.startsWith("/api/quiz/")) {
+          resp = await QuizFunction(env, url.pathname.slice("/api/quiz".length), method, body,
+            isQuizInternal ? "" : (session.payload?.sub || session.payload?.username || ""));
         } else if (url.pathname === "/api/learning" || url.pathname === "/api/learning/" || url.pathname.startsWith("/api/learning/")) {
           resp = await LearningFunction(env, url.pathname.slice("/api/learning/".length), method, body, session.payload);
         };
