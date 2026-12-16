@@ -38,7 +38,7 @@ const json = (body: any, status = 200) =>
 
 const cacheKey = (code: string) => new Request(`${CACHE_PREFIX}${code}`);
 
-async function readQuiz(env, code: string) {
+async function readQuiz(env, code: string): Promise<any> {
   const hit = await caches.default.match(cacheKey(code));
   if (!hit) return null;
   try { return await hit.json(); } catch { return null; }
@@ -224,6 +224,13 @@ async function quizCreate(env, body: any, username: string) {
     maxTokens: 12000,
     context: "exercise",
     userId: username,
+    webSearch: false,
+    webSearchQuery: "",
+    image: null,
+    conversationId: null,
+    conversationName: null,
+    titleGenerationModel: null,
+    plan: null,
   });
   if (!raw?.ok || !raw.response) {
     return json({ error: raw?.error || "La génération IA a échoué." }, 502);
@@ -309,7 +316,13 @@ Réponds UNIQUEMENT en JSON : {"score": <0-100>, "correct": <true si score >= 70
     prompt,
     maxTokens: 1200,
     context: "exercise",
-    userId: quiz.host || "lumaquiz",
+    userId: String(quiz.host || "lumaquiz"),
+    webSearch: false,
+    webSearchQuery: "",
+    image: null,
+    conversationId: null,
+    conversationName: null,
+    titleGenerationModel: null,
     plan: quiz.grader_plan || undefined,
   });
   if (!res?.ok || !res.response) return json({ error: res?.error || "Correction impossible." }, 502);
