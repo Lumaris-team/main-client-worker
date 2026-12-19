@@ -27,6 +27,7 @@ import { StatsFunction } from "./backend/settings/stats.js";
 import { CustomizationFunction } from "./backend/settings/customization.js";
 import { CredentialsFunction } from "./backend/settings/credentials.js";
 import { WorkspaceFunction } from "./backend/settings/workspace.js";
+import { AccountFunction } from "./backend/settings/account.js";
   
 import { sendMail } from "./backend/notifications/mail.js";
 
@@ -311,6 +312,9 @@ export default {
           resp = await CustomizationFunction(env, url.pathname.slice("/api/settings/customization".length), method, body, session.payload);
         } else if (url.pathname === "/api/settings/credentials" || url.pathname.startsWith("/api/settings/credentials/")) {
           resp = await CredentialsFunction(env, url.pathname.slice("/api/settings/credentials".length), method, body);
+        } else if (url.pathname === "/api/settings/account" || url.pathname.startsWith("/api/settings/account/")) {
+          resp = await AccountFunction(env, url.pathname.slice("/api/settings/account".length), method, body,
+            session.payload, request.headers.get("CF-Connecting-IP") || "unknown");
         } else if (url.pathname === "/api/settings/workspace" || url.pathname === "/api/settings/workspace/") {
           resp = await WorkspaceFunction(env, method, body, session.payload);
         } else if (url.pathname === "/api/settings/ai-models" || url.pathname === "/api/settings/ai-models/") {

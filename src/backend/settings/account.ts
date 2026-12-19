@@ -1,0 +1,140 @@
+// Section Compte — profil (prénom/nom), centre de notifications in-app et
+// changement de mot de passe étudiant.
+//
+// GET    /api/settings/account                    → { profile, notifications, unread }
+// PUT    /api/settings/account/profile            → { first_name, last_name }
+// POST   /api/settings/account/notifications/read → { id } | { all: true }
+// DELETE /api/settings/account/notifications      → { id }
+// POST   /api/settings/account/password           → { current, next }
+//
+// Le mot de passe n'est jamais stocké ici : on vérifie l'actuel via
+// authentication-client-worker (route interne), puis l'updater écrit la
+// nouvelle valeur dans le Secret Store (whitelist MAIN_PASSWORD).
+
+const NAME_MAX = 60;
+const PASSWORD_MIN = 8;
+const PASSWORD_MAX = 200;
+const NOTIFICATIONS_LIMIT = 50;
+
+const cleanName = (value) =>
+  String(value ?? "").replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, NAME_MAX);
+
+export async function addAccountNotification(db, userId, { kind, title, body = null, link = null }) {
+  await db.prepare(
+    `INSERT INTO account_notifications (id, user_id, kind, title, body, link, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`
+  ).bind(crypto.randomUUID(), userId, kind, title, body, link).run();
+}
+
+async function readNotifications(db, userId) {
+  const { results } = await db.prepare(
+    `SELECT id, kind, title, body, link, read_at, created_at
+       FROM account_notifications WHERE user_id = ?
+      ORDER BY created_at DESC LIMIT ?`
+  ).bind(userId, NOTIFICATIONS_LIMIT).all();
+  const notifications = (results || []).map((row) => ({
+    id: row.id,
+    kind: row.kind,
+    title: row.title,
+    body: row.body,
+    link: row.link,
+    read: !!row.read_at,
+    created_at: row.created_at,
+  }));
+  return { notifications, unread: notifications.filter((n) => !n.read).length };
+}
+
+async function verifyCurrentPassword(env, ip, password) {
+  if (!env.AUTH_CLIENT_WORKER) return { ok: false, error: "auth_binding_missing" };
+  const res = await env.AUTH_CLIENT_WORKER.fetch("https://authentication-client-worker/api/password/verify", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "CF-Connecting-IP": ip,
+      "X-Lumaris-Client-IP": ip,
+    },
+    body: JSON.stringify({ password }),
+  });
+  if (res.status === 403) return { ok: false, error: "wrong_password" };
+  if (res.status === 429) return { ok: false, error: "too_many_attempts" };
+  if (!res.ok) return { ok: false, error: "auth_unavailable" };
+  return { ok: true };
+}
+
+async function changeStudentPassword(env, ip, body) {
+  const current = typeof body?.current === "string" ? body.current : "";
+  const next = typeof body?.next === "string" ? body.next : "";
+  if (!current) return { error: "missing_current_password" };
+  if (next.length < PASSWORD_MIN || next.length > PASSWORD_MAX) return { error: "invalid_new_password" };
+  if (next === current) return { error: "same_password" };
+
+  const verified = await verifyCurrentPassword(env, ip, current);
+  if (!verified.ok) return { error: verified.error };
+
+  if (!env.UPDATER) return { error: "updater_binding_missing" };
+  const res = await env.UPDATER.fetch("https://updater.internal/credentials/store/MAIN_PASSWORD", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ value: next }),
+  });
+  const data: any = await res.json().catch(() => ({}));
+  if (!res.ok) return { error: "update_failed", detail: data?.error || `HTTP ${res.status}` };
+  return { changed: true };
+}
+
+export async function AccountFunction(env, sub, method, body, sessionPayload, ip) {
+  const userId = sessionPayload?.sub ?? sessionPayload?.username ?? "anonymous";
+  const db = env.settings;
+  if (!db) return { error: "settings_db_unavailable" };
+  const path = (sub || "").replace(/\/+$/, "");
+
+  if (method === "GET" && path === "") {
+    const profileRow = await db.prepare(
+      "SELECT first_name, last_name FROM account_profile WHERE user_id = ?"
+    ).bind(userId).first();
+    const profile = { first_name: profileRow?.first_name ?? "", last_name: profileRow?.last_name ?? "" };
+    return { profile, ...(await readNotifications(db, userId)) };
+  }
+
+  if (method === "PUT" && path === "/profile") {
+    const first_name = cleanName(body?.first_name);
+    const last_name = cleanName(body?.last_name);
+    await db.prepare(
+      `INSERT INTO account_profile (user_id, first_name, last_name, updated_at)
+       VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+       ON CONFLICT(user_id) DO UPDATE SET
+         first_name = excluded.first_name,
+         last_name = excluded.last_name,
+         updated_at = CURRENT_TIMESTAMP`
+    ).bind(userId, first_name, last_name).run();
+    return { profile: { first_name, last_name } };
+  }
+
+  if (method === "POST" && path === "/notifications/read") {
+    if (body?.all === true) {
+      await db.prepare(
+        "UPDATE account_notifications SET read_at = CURRENT_TIMESTAMP WHERE user_id = ? AND read_at IS NULL"
+      ).bind(userId).run();
+    } else if (typeof body?.id === "string" && body.id) {
+      await db.prepare(
+        "UPDATE account_notifications SET read_at = CURRENT_TIMESTAMP WHERE user_id = ? AND id = ?"
+      ).bind(userId, body.id).run();
+    } else {
+      return { error: "invalid_request" };
+    }
+    return readNotifications(db, userId);
+  }
+
+  if (method === "DELETE" && path === "/notifications") {
+    if (typeof body?.id !== "string" || !body.id) return { error: "invalid_request" };
+    await db.prepare("DELETE FROM account_notifications WHERE user_id = ? AND id = ?")
+      .bind(userId, body.id).run();
+    return readNotifications(db, userId);
+  }
+
+  if (method === "POST" && path === "/password") {
+    return changeStudentPassword(env, ip, body);
+  }
+
+  return { error: "method_not_allowed" };
+}
