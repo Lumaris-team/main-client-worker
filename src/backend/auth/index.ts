@@ -41,6 +41,7 @@ export async function Auth(env, path, method, body, request) {
       }
 
       const data = await response.json();
+      if (!data?.jwt || !data?.oneTimeToken) return { valid: false, reason: "auth_worker_error" };
       return { valid: true, jwt: data.jwt, oneTimeToken: data.oneTimeToken, role: data.role || "student" };
     } catch (e) {
       console.error("AUTH_WORKER_ERROR:", e);
@@ -101,8 +102,8 @@ export async function Auth(env, path, method, body, request) {
       }
       const data = await response.json();
       return {
-        valid: !!data?.jwt,
-        reason: data?.jwt ? undefined : "session_expired",
+        valid: !!(data?.jwt && data?.oneTimeToken && data?.username),
+        reason: data?.jwt && data?.oneTimeToken && data?.username ? undefined : "auth_worker_error",
         jwt: data?.jwt,
         oneTimeToken: data?.oneTimeToken,
         username: data?.username,

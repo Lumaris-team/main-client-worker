@@ -20,6 +20,8 @@ async function aiFetch(env, pathWithQuery, { method = "POST", body, headers }: a
   const init: any = { method, headers: fwd };
   if (method !== "GET" && method !== "HEAD") {
     if (body instanceof FormData) {
+      // Re-encoding FormData generates a new boundary.
+      fwd.delete("content-type");
       init.body = body;
     } else {
       init.body = JSON.stringify(body ?? {});

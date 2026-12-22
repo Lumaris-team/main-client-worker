@@ -165,43 +165,81 @@ function recRule(row) {
 function ymdUTC(d: Date) { return d.toISOString().slice(0, 10); }
 
 // "Today" for recurrence purposes comes from the client (local day) when
-// provided — UTC today would be off by one for users far from UTC. Stored
-// next_date pointers use a 1-day UTC floor so they stay valid in every
-// timezone (a pointer can be at most one day stale, never in the past).
+// provided. The stored pointer is a UTC default for older clients.
 function clientToday(body): string {
   const t = typeof body?.today === "string" ? body.today.slice(0, 10) : "";
-  return /^\d{4}-\d{2}-\d{2}$/.test(t) ? t : ymdUTC(new Date());
+  return /^\d{4}-\d{2}-\d{2}$/.test(t) && Number.isFinite(Date.parse(t)) && ymdUTC(new Date(t)) === t ? t : ymdUTC(new Date());
 }
 
-function floorKeyUTC(): string {
-  return ymdUTC(new Date(Date.now() - 86400000));
+// ---------- Jours fériés français (calculés — miroir web/iOS) ----------
+function easterSunday(y: number) {
+  const a = y % 19, b = Math.floor(y / 100), c = y % 100;
+  const d = Math.floor(b / 4), e = b % 4;
+  const f = Math.floor((b + 8) / 25), g = Math.floor((b - f + 1) / 3);
+  const h = (19 * a + b - d - g + 15) % 30;
+  const i = Math.floor(c / 4), k = c % 4;
+  const l = (32 + 2 * e + 2 * i - h - k) % 7;
+  const m = Math.floor((a + 11 * h + 22 * l) / 451);
+  const month = Math.floor((h + l - 7 * m + 114) / 31);
+  const day = ((h + l - 7 * m + 114) % 31) + 1;
+  return { month, day };
 }
-
-function isOccDay(rule, ds: string): boolean {
-  const { rec, freq, anchor } = rule;
-  if (freq === "custom" || !freq) return !!anchor && ymdUTC(anchor) === ds;
-  if (!anchor) return freq === "daily";
-  const d = new Date(`${ds}T00:00:00Z`);
-  const a = Date.UTC(anchor.getUTCFullYear(), anchor.getUTCMonth(), anchor.getUTCDate());
-  if (d.getTime() < a) return false;
-  if (freq === "daily") return true;
-  if (freq === "weekly") {
-    const days = Array.isArray(rec?.days) && rec.days.length ? rec.days.map(Number) : [anchor.getUTCDay()];
-    return days.includes(d.getUTCDay());
-  }
-  if (freq === "monthly") {
-    const doms = Array.isArray(rec?.doms) && rec.doms.length ? rec.doms.map(Number)
-      : [rec?.dom || anchor.getUTCDate()];
-    const dim = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)).getUTCDate();
-    return doms.some((dom) => d.getUTCDate() === Math.min(dom, dim));
-  }
-  if (freq === "yearly") {
-    const mo = rec?.month || anchor.getUTCMonth() + 1;
-    const dy = rec?.day || anchor.getUTCDate();
-    const dim = new Date(Date.UTC(d.getUTCFullYear(), mo, 0)).getUTCDate();
-    return d.getUTCMonth() + 1 === mo && d.getUTCDate() === Math.min(dy, dim);
+const FR_HOLIDAY_FIXED = new Set(["1-1", "5-1", "5-8", "7-14", "8-15", "11-1", "11-11", "12-25"]);
+function isFrenchHoliday(y: number, m: number, d: number) {
+  if (FR_HOLIDAY_FIXED.has(`${m}-${d}`)) return true;
+  const e = easterSunday(y);
+  const easter = Date.UTC(y, e.month - 1, e.day);
+  for (const off of [0, 1, 39, 50]) { // Pâques, Lundi de Pâques, Ascension, Lundi de Pentecôte
+    const t = new Date(easter + off * 86400000);
+    if (t.getUTCMonth() + 1 === m && t.getUTCDate() === d) return true;
   }
   return false;
+}
+
+// Exclusions additional_data.recurrence.skip — mêmes règles que le web :
+// weekend / jours fériés français / course_days (weekdays getUTCDay).
+function skipExcluded(rec, ds) {
+  const skip = rec?.skip;
+  if (!skip || typeof skip !== "object") return false;
+  const wd = new Date(`${ds}T00:00:00Z`).getUTCDay();
+  if (skip.weekend && (wd === 0 || wd === 6)) return true;
+  if (skip.holidays) {
+    const [y, m, d] = ds.split("-").map(Number);
+    if (isFrenchHoliday(y, m, d)) return true;
+  }
+  const cd = Array.isArray(skip.course_days) ? skip.course_days.map(Number) : [];
+  return cd.length > 0 && cd.includes(wd);
+}
+
+function isOccDay(rule, ds) {
+  const { rec, freq, anchor } = rule;
+  let match = false;
+  if (freq === "custom" || !freq) {
+    match = !!anchor && ymdUTC(anchor) === ds;
+  } else if (!anchor) {
+    match = freq === "daily";
+  } else {
+    const d = new Date(`${ds}T00:00:00Z`);
+    const a = Date.UTC(anchor.getUTCFullYear(), anchor.getUTCMonth(), anchor.getUTCDate());
+    if (d.getTime() >= a) {
+      if (freq === "daily") match = true;
+      else if (freq === "weekly") {
+        const days = Array.isArray(rec?.days) && rec.days.length ? rec.days.map(Number) : [anchor.getUTCDay()];
+        match = days.includes(d.getUTCDay());
+      } else if (freq === "monthly") {
+        const doms = Array.isArray(rec?.doms) && rec.doms.length ? rec.doms.map(Number)
+          : [rec?.dom || anchor.getUTCDate()];
+        const dim = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)).getUTCDate();
+        match = doms.some((dom) => d.getUTCDate() === Math.min(dom, dim));
+      } else if (freq === "yearly") {
+        const mo = rec?.month || anchor.getUTCMonth() + 1;
+        const dy = rec?.day || anchor.getUTCDate();
+        const dim = new Date(Date.UTC(d.getUTCFullYear(), mo, 0)).getUTCDate();
+        match = d.getUTCMonth() + 1 === mo && d.getUTCDate() === Math.min(dy, dim);
+      }
+    }
+  }
+  return match && !skipExcluded(rec, ds);
 }
 
 function parseDoneDates(v): Set<string> {
@@ -213,12 +251,12 @@ function parseDoneDates(v): Set<string> {
 
 // Earliest occurrence day >= `from` ("YYYY-MM-DD", UTC) not in doneSet.
 // null when the schedule has no future occurrence (e.g. custom past anchor).
-function nextPendingDate(row, doneSet: Set<string>, from: string): string | null {
+export function nextPendingDate(row, doneSet: Set<string>, from: string): string | null {
   const rule = recRule(row);
   if (rule.freq === "custom" || !rule.freq) {
     if (!rule.anchor) return null;
     const ad = ymdUTC(rule.anchor);
-    return ad >= from && !doneSet.has(ad) ? ad : null;
+    return ad >= from && !doneSet.has(ad) && !skipExcluded(rule.rec, ad) ? ad : null;
   }
   const start = new Date(`${from}T00:00:00Z`);
   const limit = new Date(start.getTime() + 366 * 5 * 86400000);
@@ -233,7 +271,7 @@ async function refreshRepeatState(db, table, taskId) {
   const row = await getRow(db, table, taskId);
   if (!row) return null;
   const done = parseDoneDates(row.done_dates);
-  const next = nextPendingDate(row, done, floorKeyUTC());
+  const next = nextPendingDate(row, done, ymdUTC(new Date()));
   await db.prepare(`UPDATE ${table} SET next_date = ? WHERE task_id = ?`).bind(next, Number(taskId)).run();
   return next;
 }
@@ -309,7 +347,7 @@ export async function TasksFunction(env, subpath, method, body, session) {
         const hasDone = cols.has("is_done");
         if (body?.done !== undefined && body?.done !== null && hasDone) {
           clauses.push("is_done = ?");
-          binds.push(body.done ? 1 : 0);
+          binds.push([true, 1, "1", "true"].includes(body.done) ? 1 : 0);
         }
         if (body?.q) {
           clauses.push("(title LIKE ? OR text_body LIKE ?)");
@@ -325,7 +363,12 @@ export async function TasksFunction(env, subpath, method, body, session) {
         if (clauses.length) sql += ` WHERE ${clauses.join(" AND ")}`;
         sql += hasDone ? " ORDER BY is_done ASC, task_id DESC" : " ORDER BY task_id DESC";
         const { results } = await db.prepare(sql).bind(...binds).all();
-        result[table] = results || [];
+        const rows = results || [];
+        if (REPEAT_LIKE.test(table)) {
+          const today = clientToday(body);
+          for (const row of rows) row.next_date = nextPendingDate(row, parseDoneDates(row.done_dates), today);
+        }
+        result[table] = rows;
       }
       return { tables: result };
     }
@@ -345,7 +388,7 @@ export async function TasksFunction(env, subpath, method, body, session) {
       }
       if (REPEAT_LIKE.test(table)) {
         fields.done_dates = "[]";
-        fields.next_date = nextPendingDate(fields, new Set(), floorKeyUTC());
+        fields.next_date = nextPendingDate(fields, new Set(), clientToday(body));
       }
       await insertRow(db, table, fields);
       const row = await getRow(db, table, id);
@@ -380,11 +423,10 @@ export async function TasksFunction(env, subpath, method, body, session) {
         const today = clientToday(body);
         let target = typeof body?.date === "string" && /^\d{4}-\d{2}-\d{2}/.test(body.date)
           ? body.date.slice(0, 10) : null;
-        // Pending floor = earliest of client-today and the UTC floor used for
-        // stored next_date — lets an overdue occurrence (next_date = UTC
-        // yesterday) be checked off in order instead of being skipped forever.
-        const pendingFloor = [today, floorKeyUTC()].sort()[0];
-        const pending = nextPendingDate(row, done, pendingFloor);
+        // A missed day must not prevent checking today's occurrence.
+        // Accept yesterday only when explicitly selected by a legacy client.
+        const yesterday = ymdUTC(new Date(Date.parse(today) - 86400000));
+        const pending = nextPendingDate(row, done, target === yesterday ? yesterday : today);
         if (!target) {
           if (!pending) throw new Error("Aucune occurrence à venir");
           target = pending;
@@ -405,7 +447,7 @@ export async function TasksFunction(env, subpath, method, body, session) {
         await syncEdHomework(env, row, done.has(target));
         return { task_id: Number(body.task_id), table, date: target, done: done.has(target), done_dates: sorted, next_date: next };
       }
-      const next = row.is_done ? 0 : 1;
+      const next = [true, 1, "1", "true"].includes(row.is_done) ? 0 : 1;
       await db.prepare(`UPDATE ${table} SET is_done = ? WHERE task_id = ?`)
         .bind(next, Number(body.task_id)).run();
       await syncEdHomework(env, row, next === 1);

@@ -25,3 +25,6 @@ Thumbs.db
 # Build outputs
 dist/
 build/
+# Local Wrangler secrets
+.dev.vars
+.dev.vars.*
