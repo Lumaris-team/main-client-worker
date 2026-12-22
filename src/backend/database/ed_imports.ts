@@ -147,7 +147,7 @@ export async function getEdSnapshot(env) {
 
   try {
     const { results } = await db.prepare(
-      "SELECT mark_id, periode, matiere, titre, note, note_sur, coefficient, date, date_saisie, commentaire, classe_moyenne, classe_min, classe_max FROM ed_marks WHERE source = 'ed' ORDER BY date DESC LIMIT 300"
+      "SELECT mark_id, periode, matiere, titre, note, note_sur, coefficient, non_significatif, date, date_saisie, commentaire, classe_moyenne, classe_min, classe_max FROM ed_marks WHERE source = 'ed' ORDER BY date DESC LIMIT 300"
     ).all();
     if (results?.length) out.marks = results;
   } catch { /* ed_marks may be absent */ }

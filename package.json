@@ -4,6 +4,7 @@
   "type": "module",
   "private": true,
   "scripts": {
+    "test": "node --test test/*.test.mjs",
     "predeploy": "node scripts/predeploy-d1.mjs",
     "deploy": "wrangler deploy"
   },

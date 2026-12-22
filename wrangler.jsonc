@@ -4,13 +4,16 @@
   "compatibility_date": "2026-05-22",
   "workers_dev": true,
   "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": {
+    "bindings": [{ "name": "QUIZ_STORE", "class_name": "QuizStore" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["QuizStore"] }],
   "vars": {
     "MODE": "production",
     "SITE": "enabled",
     // Annuaire LUMAQUIZ : enregistre chaque code créé sur main-website.
-    // Doit correspondre à LUMAQUIZ_DIRECTORY_KEY côté main-website.
-    "LUMAQUIZ_SITE": "https://lumaris.fr.eu.org",
-    "LUMAQUIZ_DIRECTORY_KEY": "lumaris-lumaquiz-directory"
+    // Ajouter le secret Wrangler LUMAQUIZ_DIRECTORY_KEY partagé avec main-website.
+    "LUMAQUIZ_SITE": "https://lumaris.fr.eu.org"
   },
   // ÉcoleDirecte credentials live on ed-client-worker (ED_USERNAME /
   // ED_PASSWORD set directly on that worker) and MEGA credentials on

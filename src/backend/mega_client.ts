@@ -20,7 +20,7 @@ async function megaRequest(env, path, { method = "GET", body }: any = {}) {
   }
   const res = await env.MEGA_CLIENT.fetch(new Request(`https://mega.internal/${path}`, init));
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
+  if (!res.ok || data?.success === false) {
     throw new Error(data?.error || `MEGA worker error (${res.status})`);
   }
   return data;
@@ -59,6 +59,8 @@ export async function megaFilesProxy(env, subPath, method, body, headers) {
   const init: any = { method, headers: megaHeaders };
   if (method !== "GET" && method !== "HEAD") {
     if (body instanceof FormData) {
+      // Re-encoding FormData generates a new boundary.
+      megaHeaders.delete("content-type");
       init.body = body;
     } else {
       init.body = JSON.stringify(body ?? {});
@@ -72,7 +74,7 @@ export async function megaFilesProxy(env, subPath, method, body, headers) {
     new Request(`https://mega.internal/${subPath || ""}`, init)
   );
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
+  if (!res.ok || data?.success === false) {
     throw new Error(data?.error || `MEGA worker error (${res.status})`);
   }
   return data;

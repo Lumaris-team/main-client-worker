@@ -1,9 +1,9 @@
-// LumaQuiz — création et cache des quiz côté compte.
+// LumaQuiz — création et stockage temporaire des quiz côté compte.
 //
 //   POST /api/quiz/create   {scope, subject_id|chapter_id, count, difficulty,
 //                           formats, time_per_question, grader_provider}
-//     → questions générées par IA, stockées en Cache API sous quiz:<code>,
-//       code 6 chiffres + fetch_key (secret par quiz) enregistrés dans
+//     → questions générées par IA, stockées dans un objet par code,
+//       code à 6 chiffres enregistré dans
 //       l'annuaire main-website (code → compte) pour que les joueurs
 //       rejoignent le bon worker.
 //   POST /api/quiz/fetch    {code, fetch_key}   (interne uniquement)
@@ -12,11 +12,11 @@
 //     → correction IA des réponses rédigées, via le provider choisi
 //       à la création (plan override envoyé à ai-client-worker).
 //
-// Le quiz n'est persisté nulle part : Cache API uniquement, TTL 6 h.
+// Les questions et la clé restent dans le compte de l’hôte pendant 6 h.
 
 import { aiRun } from "../ai_client.js";
 
-const QUIZ_TTL = 6 * 3600; // secondes — même durée côté Cache API et annuaire
+const QUIZ_TTL = 6 * 3600; // secondes — même durée que l’annuaire
 const CACHE_PREFIX = "https://lumaquiz-cache.internal/quiz/";
 const GRADER_MODELS: Record<string, string> = {
   gemini: "gemini-2.5-flash",
@@ -38,16 +38,48 @@ const json = (body: any, status = 200) =>
 
 const cacheKey = (code: string) => new Request(`${CACHE_PREFIX}${code}`);
 
-async function readQuiz(env, code: string): Promise<any> {
-  const hit = await caches.default.match(cacheKey(code));
-  if (!hit) return null;
-  try { return await hit.json(); } catch { return null; }
+// Keep questions in the host account. A QuizRoom may run far from the
+// host, so the HTTP cache of the creating region cannot be the data store.
+export class QuizStore {
+  private storage: DurableObjectStorage;
+  constructor(ctx: DurableObjectState) { this.storage = ctx.storage; }
+
+  async fetch(request: Request) {
+    const next = request.method === "PUT" ? await request.json<any>() : null;
+    const current = await this.storage.get<any>("quiz");
+    const active = current && current.created_at + QUIZ_TTL * 1000 > Date.now();
+    if (next) {
+      if (active) return json({ error: "code_taken" }, 409);
+      await Promise.all([
+        this.storage.put("quiz", next),
+        this.storage.setAlarm(next.created_at + QUIZ_TTL * 1000),
+      ]);
+      return json({ ok: true });
+    }
+    if (request.method === "DELETE") {
+      if (current) await this.storage.delete("quiz");
+      return json({ ok: true });
+    }
+    return active ? json(current) : json(null, 404);
+  }
+
+  async alarm() {
+    const quiz = await this.storage.get<any>("quiz");
+    if (quiz && quiz.created_at + QUIZ_TTL * 1000 <= Date.now()) await this.storage.delete("quiz");
+  }
 }
 
-async function writeQuiz(env, record: any) {
-  await caches.default.put(cacheKey(record.code), new Response(JSON.stringify(record), {
-    headers: { "Content-Type": "application/json", "Cache-Control": `max-age=${QUIZ_TTL}` },
-  }));
+function quizStore(env, code: string) {
+  return env.QUIZ_STORE.get(env.QUIZ_STORE.idFromName(code));
+}
+
+async function readQuiz(env, code: string): Promise<any> {
+  if (!/^\d{6}$/.test(code)) return null;
+  const response = await quizStore(env, code).fetch("https://quiz.internal/");
+  if (response.ok) return response.json();
+  // Quizzes created before the migration may still be in the local cache.
+  const hit = await caches.default.match(cacheKey(code));
+  return hit ? hit.json().catch(() => null) : null;
 }
 
 function newCode(): string {
@@ -126,7 +158,7 @@ function buildQuizPrompt(source: string, opts: any): string {
   const formatSpec = formats.map((f) => `- ${FORMAT_LABELS[f]}`).join("\n");
   const time = Math.max(5, Math.min(120, Number(opts.time_per_question) || 20));
 
-  return `Tu es un concepteur de quiz estilo Kahoot pour réviser un cours. À partir du contenu ci-dessous, crée EXACTEMENT ${count} questions de révision, de difficulté ${diffLabel}.
+  return `Tu prépares un quiz de révision en français. À partir du contenu ci-dessous, crée EXACTEMENT ${count} questions de révision, de difficulté ${diffLabel}.
 
 TYPES DE QUESTIONS AUTORISÉS (n'utilise QUE ceux-ci, répartis équitablement) :
 ${formatSpec}
@@ -138,7 +170,7 @@ RÈGLES :
 - "truefalse" : une affirmation sur le cours. "correct" = true ou false.
 - "written" : question ouverte avec une réponse attendue en une phrase — "expected" = réponse modèle, "hint" = indice court.
 - "prompt" = énoncé clair et concis en français. "time" = ${time} secondes pour tous.
-- Mélange les types ; ne dépasse jamais 50 % d'un même type.
+- Utilise uniquement les formats demandés et répartis-les aussi équitablement que possible.
 
 Réponds UNIQUEMENT en JSON compact, sans markdown :
 {"questions":[{"type":"choice|multi|truefalse|written","prompt":"...","options":["..."],"correct":0,"expected":"...","hint":"...","time":${time}}]}
@@ -158,26 +190,30 @@ function parseQuizQuestions(raw: string, count: number, timeDefault: number): an
   for (const q of list) {
     const type = String(q?.type || "").toLowerCase();
     const prompt = String(q?.prompt || "").trim();
-    if (!prompt) continue;
+    if (!prompt || !Object.hasOwn(FORMAT_LABELS, type)) continue;
     const item: any = {
       id: out.length,
-      type: ["choice", "multi", "truefalse", "written"].includes(type) ? type : "written",
+      type,
       prompt: prompt.slice(0, 1000),
       time: Math.max(5, Math.min(120, Number(q?.time) || timeDefault)),
     };
     if (item.type === "choice" || item.type === "multi") {
-      const opts = (Array.isArray(q?.options) ? q.options : []).map((o) => String(o).trim()).filter(Boolean).slice(0, 6);
-      if (opts.length < 2) continue;
+      const opts = (Array.isArray(q?.options) ? q.options : []).map((o) => String(o ?? "").trim()).slice(0, 6);
+      if (opts.length < 2 || opts.some(o => !o)) continue;
       item.options = opts;
       const corr = q?.correct;
       const idx = Array.isArray(corr) ? corr : [corr];
-      item.correct = idx.map((i) => Number(i)).filter((i) => Number.isInteger(i) && i >= 0 && i < opts.length);
+      if (!idx.every(i => /^\d+$/.test(String(i)) && Number(i) < opts.length)) continue;
+      item.correct = [...new Set(idx.map(Number))];
       if (!item.correct.length) continue;
       if (item.type === "choice") item.correct = item.correct[0];
     } else if (item.type === "truefalse") {
-      item.correct = q?.correct === true || q?.correct === "true" || q?.correct === "vrai";
+      const value = String(q.correct).trim().toLowerCase();
+      if (!["true", "false", "vrai", "faux"].includes(value)) continue;
+      item.correct = value === "true" || value === "vrai";
     } else {
-      item.expected = String(q?.expected || "").slice(0, 600);
+      item.expected = String(q?.expected || "").trim().slice(0, 600);
+      if (!item.expected) continue;
       if (q?.hint) item.hint = String(q.hint).slice(0, 300);
     }
     out.push(item);
@@ -193,19 +229,25 @@ async function registerCode(env, code: string, username: string) {
   const site = String(env.LUMAQUIZ_SITE || "https://lumaris.fr.eu.org").replace(/\/+$/, "");
   const key = String(env.LUMAQUIZ_DIRECTORY_KEY || "");
   try {
-    await fetch(`${site}/api/lumaquiz/register`, {
+    const res = await fetch(`${site}/api/lumaquiz/register`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ key, code, username, ttl: QUIZ_TTL }),
     });
-  } catch (e) {
-    console.warn("LumaQuiz directory register failed:", e?.message || e);
+    const result: any = await res.json();
+    if (res.status === 409) return "taken";
+    return res.ok && result?.ok === true;
+  } catch {
+    return false;
   }
 }
 
 // ---------- Handlers ----------
 
 async function quizCreate(env, body: any, username: string) {
+  if (!env.QUIZ_STORE || typeof env.LUMAQUIZ_DIRECTORY_KEY !== "string" || !env.LUMAQUIZ_DIRECTORY_KEY.trim()) {
+    return json({ error: "La création de quiz n’est pas encore configurée sur ce compte." }, 503);
+  }
   const source = await gatherSource(env, body);
   if ("error" in source) return json({ error: source.error }, 400);
 
@@ -249,14 +291,8 @@ async function quizCreate(env, body: any, username: string) {
     : null;
 
   const fetchKey = `${crypto.randomUUID()}${crypto.randomUUID()}`;
-  let code = newCode();
-  for (let i = 0; i < 10; i++) {
-    if (!(await readQuiz(env, code))) break;
-    code = newCode();
-  }
-
   const quiz = {
-    code,
+    code: "",
     fetch_key: fetchKey,
     title: String(body?.title || "").trim().slice(0, 120) || source.title,
     subject_id: Number(body?.subject_id) || null,
@@ -266,11 +302,24 @@ async function quizCreate(env, body: any, username: string) {
     questions,
     grader_plan: graderPlan,
   };
-  await writeQuiz(env, quiz);
-  await registerCode(env, code, username);
+  let registered = false;
+  for (let attempt = 0; attempt < 10; attempt++) {
+    quiz.code = newCode();
+    const store = quizStore(env, quiz.code);
+    const saved = await store.fetch("https://quiz.internal/", { method: "PUT", body: JSON.stringify(quiz) });
+    if (saved.status === 409) continue;
+    if (!saved.ok) break;
+    const status = await registerCode(env, quiz.code, username);
+    if (status === true) { registered = true; break; }
+    await store.fetch("https://quiz.internal/", { method: "DELETE" });
+    if (status !== "taken") break;
+  }
+  if (!registered) {
+    return json({ error: "Impossible de publier le code du quiz. Réessayez dans un instant." }, 503);
+  }
 
   return json({
-    code,
+    code: quiz.code,
     fetch_key: fetchKey,
     title: quiz.title,
     questions_count: questions.length,
@@ -342,13 +391,18 @@ Réponds UNIQUEMENT en JSON : {"score": <0-100>, "correct": <true si score >= 70
   }
 }
 
-export async function QuizFunction(env, subpath, method, body, username) {
+export async function QuizFunction(env, subpath, method, body, username, internal = false) {
   const action = String(subpath || "").replace(/^\/+|\/+$/g, "") || "create";
   if (method !== "POST") return json({ error: "method_not_allowed" }, 405);
 
-  // fetch/grade sont réservés aux appels service-binding (le hostname est
-  // réécrit par le binding) — index.ts les exempte du JWT uniquement pour
-  // ce hostname, et fetch_key authentifie chaque quiz.
+  // The account worker validates the session for creation. The room uses
+  // its local MAIN_CLIENT service binding for the remaining operations.
+  if (action !== "create" && !internal) return json({ error: "forbidden" }, 403);
+  if (action === "info") {
+    const quiz = await readQuiz(env, String(body?.code || ""));
+    if (!quiz) return json({ error: "quiz_not_found" }, 404);
+    return json({ expires_at: quiz.created_at + QUIZ_TTL * 1000 });
+  }
   if (action === "fetch") return await quizFetch(env, body);
   if (action === "grade") return await quizGrade(env, body);
   if (action === "create") {

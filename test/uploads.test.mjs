@@ -1,0 +1,25 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {megaFilesProxy} from '../src/backend/mega_client.ts';
+import {aiProxy} from '../src/backend/ai_client.ts';
+
+for (const [service,proxy] of [['MEGA_CLIENT',megaFilesProxy],['AI_CLIENT',aiProxy]]) {
+  test(service + ' forwards a multipart file without altering bytes or reusing the boundary', async () => {
+    const headers = new Headers({'Content-Type':'multipart/form-data; boundary=old'});
+    const form = new FormData();
+    form.set('file', new Blob([new Uint8Array([0,194,225,255])]),'été.bin');
+    form.set('relativePath','Dossier/été.bin');
+    const env = { [service]: { async fetch(request) {
+      assert.notEqual(request.headers.get('Content-Type'),headers.get('Content-Type'));
+      const incoming = await request.formData();
+      assert.equal(incoming.get('relativePath'),'Dossier/été.bin');
+      assert.deepEqual([...new Uint8Array(await incoming.get('file').arrayBuffer())],[0,194,225,255]);
+      return Response.json({success:true});
+    }} };
+    assert.deepEqual(await proxy(env,'upload','POST',form,headers),{success:true});
+  });
+}
+test('MEGA refuses logical failures even with an HTTP 200',async()=>{
+  const env={ MEGA_CLIENT: {fetch:async()=>Response.json({success:false,error:'offline'})}};
+  await assert.rejects(megaFilesProxy(env,'list','GET'),/offline/);
+});

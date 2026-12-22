@@ -108,7 +108,7 @@ export default {
         "GET, POST, DELETE, PUT, PATCH, OPTIONS",
 
       "Access-Control-Allow-Headers":
-        "*"
+        "Authorization, Content-Type, Filter, New_Token, New-Token, Accept, *"
     };
 
     if (method === "OPTIONS") {
@@ -163,12 +163,12 @@ export default {
 
 
     if (url.pathname.startsWith("/api/")) {
-      // LumaQuiz internals: fetch/grade are only reachable through the
+      // LumaQuiz internals: info/fetch/grade are only reachable through the
       // service-binding hostname ("main-client-worker") — public traffic
       // always arrives on the account workers.dev hostname, so this cannot
       // be spoofed. fetch_key inside the quiz record authenticates each call.
       const isQuizInternal = url.hostname === "main-client-worker" &&
-        (url.pathname === "/api/quiz/fetch" || url.pathname === "/api/quiz/grade");
+        ["/api/quiz/info", "/api/quiz/fetch", "/api/quiz/grade"].includes(url.pathname);
       // Every data route requires a valid JWT in the Authorization header.
       // /api/auth/* are intentionally reachable without one (they bootstrap the login + token exchange).
       const authHeader = headers.get("Authorization") || "";
@@ -188,7 +188,7 @@ export default {
           ((url.pathname === "/api/tasks/list" || url.pathname === "/api/tasks/meta") && method === "POST") ||
           (url.pathname === "/api/subjects/list" && method === "POST") ||
           ((url.pathname === "/api/ed/marks" || url.pathname === "/api/ed/marks/") && method === "GET") ||
-          (url.pathname.startsWith("/api/ed/") && method === "GET");
+          (url.pathname === "/api/ed/grades" && method === "GET");
         if (!parentOk) {
           return new Response(JSON.stringify({ error: "forbidden", reason: "parent_read_only" }), {
             status: 403,
@@ -234,6 +234,11 @@ export default {
             const v = headers.get(h);
             if (v) edHeaders.set(h, v);
           }
+          if (session.payload?.role === "parent") {
+            edHeaders.set("filter", "true");
+            edHeaders.delete("new_token");
+            edHeaders.delete("new-token");
+          }
           // ED cloud file download returns raw bytes — stream it through
           // instead of the JSON {resp} wrapper used by every other route.
           if (sub.startsWith("files/download/")) {
@@ -270,7 +275,8 @@ export default {
             resp = edData;
             try {
               const cached = await getEdSnapshot(env);
-              if (cached) resp = { ...edData, cached };
+              if (cached) resp = { ...edData, cached: session.payload?.role === "parent"
+                ? { marks: cached.marks, snapshot_at: cached.snapshot_at } : cached };
             } catch { /* snapshot is best-effort */ }
           } else if (!edRes.ok) {
             throw new Error(edData?.error || `ED worker error (${edRes.status})`);
@@ -326,8 +332,11 @@ export default {
         } else if (url.pathname === "/api/subjects" || url.pathname === "/api/subjects/" || url.pathname.startsWith("/api/subjects/")) {
           resp = await SubjectsFunction(env, url.pathname.slice("/api/subjects/".length), method, body);
         } else if (url.pathname === "/api/quiz" || url.pathname === "/api/quiz/" || url.pathname.startsWith("/api/quiz/")) {
-          resp = await QuizFunction(env, url.pathname.slice("/api/quiz".length), method, body,
-            isQuizInternal ? "" : (session.payload?.sub || session.payload?.username || ""));
+          const quiz = await QuizFunction(env, url.pathname.slice("/api/quiz".length), method, body,
+            isQuizInternal ? "" : (session.payload?.sub || session.payload?.username || ""), isQuizInternal);
+          // QuizFunction already produces a Response. Serializing it as an
+          // object loses both its body and its status (including error codes).
+          return new Response(quiz.body, { status: quiz.status, headers: { ...corsHeaders, "Cache-Control": "no-store" } });
         } else if (url.pathname === "/api/learning" || url.pathname === "/api/learning/" || url.pathname.startsWith("/api/learning/")) {
           resp = await LearningFunction(env, url.pathname.slice("/api/learning/".length), method, body, session.payload);
         };
@@ -364,3 +373,4 @@ export default {
 
 // Export the workflows code
 export { CheckGradesWorkflow };
+export { QuizStore } from "./backend/quiz/index.js";
