@@ -1,3 +1,4 @@
+import { subjectGraphs } from "./graphs.js";
 // Subjects & chapters API — backed by the `subjects_data` D1 database.
 // subjects: subject_id, subject_name, ed_subject_id/code/name, comments,
 //           tests_comments, ai_comments, methods
@@ -115,6 +116,7 @@ const SUBJECT_EXTRA_COLUMNS = [
   ["foreign_language", "TEXT"],
   ["icon_id", "TEXT"],
   ["chapters_diagram", "INTEGER DEFAULT 0"],
+  ["graphs", "TEXT NOT NULL DEFAULT '[]'"],
   ["has_calculator", "INTEGER DEFAULT 0"],
   ["has_converter", "INTEGER DEFAULT 0"],
   ["has_readings", "INTEGER DEFAULT 0"],
@@ -133,8 +135,8 @@ async function ensureSubjectColumns(db) {
       }
     }
     columnCache.delete("subjects");
-  } catch { /* subjects table may not exist yet */ }
-  subjectColumnsReady = true;
+    subjectColumnsReady = true;
+  } catch { /* Table creation may still be in progress. Retry on the next request. */ }
 }
 
 // Extra chapter columns added lazily — ALTER TABLE is cheap and idempotent.
@@ -312,11 +314,15 @@ export async function SubjectsFunction(env, subpath, method, body) {
   if (!db) throw new Error("subjects_data D1 binding is not configured");
   const action = String(subpath || "").replace(/^\/+|\/+$/g, "") || "list";
   await ensureSubjectColumns(db);
+  if (action.startsWith("graphs/")) return subjectGraphs(db, action, method, body);
+  // Large collections are read on demand only, never on a dashboard or parent list.
+  const publicColumns = async () => [...await tableColumns(db, "subjects")]
+    .filter(name => name !== "graphs").map(name => '"' + String(name).replaceAll('"','""') + '"').join(", ");
   if (action.includes("chapter")) await ensureChapterColumns(db);
 
   switch (action) {
     case "list": {
-      const subjects = (await db.prepare("SELECT * FROM subjects ORDER BY subject_id").all()).results || [];
+      const subjects = (await db.prepare(`SELECT ${await publicColumns()} FROM subjects ORDER BY subject_id`).all()).results || [];
       let chapters = [];
       if (body?.subject_id !== undefined && body?.subject_id !== null && body?.subject_id !== "") {
         chapters = (await db.prepare("SELECT * FROM chapters WHERE subject_id = ? ORDER BY lesson_id")
@@ -334,8 +340,9 @@ export async function SubjectsFunction(env, subpath, method, body) {
       const id = await nextId(db, "subjects", "subject_id");
       const fields = { ...(body?.fields || body || {}) };
       delete fields.subject_id;
+      delete fields.graphs;
       await insertRow(db, "subjects", "subject_id", { ...fields, subject_id: id }, SUBJECT_DEFAULTS);
-      const row = await db.prepare("SELECT * FROM subjects WHERE subject_id = ?").bind(id).first();
+      const row = await db.prepare(`SELECT ${await publicColumns()} FROM subjects WHERE subject_id = ?`).bind(id).first();
       return { created: true, subject: row };
     }
 
@@ -343,11 +350,12 @@ export async function SubjectsFunction(env, subpath, method, body) {
       const cols = await tableColumns(db, "subjects");
       const clean = pickFields(body?.fields || {}, cols);
       delete clean.subject_id;
+      delete clean.graphs;
       const keys = Object.keys(clean);
       if (!keys.length) throw new Error("No writable fields provided");
       await db.prepare(`UPDATE subjects SET ${keys.map((k) => `${k} = ?`).join(", ")} WHERE subject_id = ?`)
         .bind(...keys.map((k) => clean[k]), Number(body?.subject_id)).run();
-      const row = await db.prepare("SELECT * FROM subjects WHERE subject_id = ?").bind(Number(body.subject_id)).first();
+      const row = await db.prepare(`SELECT ${await publicColumns()} FROM subjects WHERE subject_id = ?`).bind(Number(body.subject_id)).first();
       return { updated: true, subject: row };
     }
 

@@ -96,7 +96,7 @@ async function getD1Stats(env) {
       try {
         [bytes, dbTables] = await Promise.all([d1SizeBytes(db), d1TableSizes(db)]);
       } catch (error) {
-        console.error(`Error sizing D1 ${def.binding}:`, error);
+        console.error("Error sizing D1");
       }
     }
     totalBytes += bytes;
@@ -118,7 +118,7 @@ export async function StatsFunction(env) {
   try {
     // Fetch AI usage limits from ai-client-worker (non-fatal if unavailable)
     const aiStats = await aiLimits(env).catch(() => ({
-      daily: { used: 0, limit: 10000, percentage: 0, unit: "neurones" },
+      daily: { used: null, unit: "tokens" },
       models: [],
     }));
 
@@ -132,14 +132,12 @@ export async function StatsFunction(env) {
       d1: d1Stats
     };
   } catch (error) {
-    console.error("Error fetching stats:", error);
+    console.error("Error fetching stats");
     return {
       ai: {
         daily: {
-          used: 0,
-          limit: 10000,
-          percentage: 0,
-          unit: "neurones"
+          used: null,
+          unit: "tokens"
         },
         models: []
       },

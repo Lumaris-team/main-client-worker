@@ -39,7 +39,10 @@ test('only the creator registers a quiz, the internal guest check returns only a
     if (!attempts++) return Response.json({ok:false},{status:409});
     return Response.json({ok:true});
   });
-  const create = user=>QuizFunction(env,'create','POST',{scope:'chapter',chapter_id:1},user);
+  const create = (user,grader_model='org/example:free')=>QuizFunction(env,'create','POST',{
+    scope:'chapter',chapter_id:1,grader_provider:'openrouter',grader_model
+  },user);
+  assert.equal((await create('creator','')).status,400);
   assert.equal((await create('')).status,401);
   const created = await (await create('creator')).json();
   assert.equal(attempts,2);
@@ -54,4 +57,15 @@ test('only the creator registers a quiz, the internal guest check returns only a
   const {quiz}=await (await get(fetch_key)).json();
   assert.equal(quiz.questions[0].correct,false);
   assert.equal(quiz.host,'creator');
+  let grading;
+  env.AI_CLIENT.fetch=async req=>{
+    grading=await req.json();
+    return Response.json({ok:true,response:JSON.stringify({score:85})});
+  };
+  const grade = await QuizFunction(env,'grade','POST',{code,fetch_key,question:{prompt:'Q'},answer:'A'},'',true);
+  assert.equal(grade.status,200);
+  assert.equal(grading.userId,'creator');
+  assert.deepEqual(grading.plan.providers,[{
+    provider:'openrouter',model:'org/example:free',use_search:false,halt_on_error:true,enabled:true
+  }]);
 });

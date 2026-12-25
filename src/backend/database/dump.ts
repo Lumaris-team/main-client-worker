@@ -1,3 +1,4 @@
+import { portableTable } from "./privacy.js";
 // Full D1 dump — read-only export of every table in every database,
 // used by the iOS app to mirror all data locally for offline access.
 // GET /api/dump → { databases: { timetable: { tasks: [...], ... }, ... } }
@@ -15,6 +16,7 @@ async function dumpDatabase(db) {
     .all();
   const out = {};
   for (const { name } of tables ?? []) {
+    if (!portableTable(name)) continue;
     try {
       const { results } = await db
         .prepare(`SELECT * FROM "${name.replace(/"/g, '""')}" LIMIT ${ROW_LIMIT}`)
@@ -26,7 +28,7 @@ async function dumpDatabase(db) {
         ? (results ?? []).filter((r) => Number(r?.validated ?? 1) !== 0)
         : (results ?? []);
     } catch (e) {
-      out[name] = { error: e?.message || String(e) };
+      out[name] = { error: "unavailable" };
     }
   }
   return out;
@@ -41,7 +43,7 @@ export async function DumpFunction(env, method) {
     try {
       databases[key] = await dumpDatabase(db);
     } catch (e) {
-      databases[key] = { error: e?.message || String(e) };
+      databases[key] = { error: "unavailable" };
     }
   }));
   return { databases, dumped_at: new Date().toISOString() };

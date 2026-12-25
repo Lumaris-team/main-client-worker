@@ -98,7 +98,7 @@ async function getCustomizationSettings(env) {
     }
     return { settings };
   } catch (error) {
-    console.error("Error fetching customization settings:", error);
+    console.error("Error fetching customization settings");
     return { error: "failed_to_fetch_settings" };
   }
 }
@@ -141,7 +141,7 @@ async function setCustomizationSettings(env, settings) {
 
     return { settings: saved };
   } catch (error) {
-    console.error("Error saving customization settings:", error);
+    console.error("Error saving customization settings");
     return { error: "failed_to_save_settings" };
   }
 }

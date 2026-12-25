@@ -126,8 +126,6 @@ export async function convertUnits(env, type, value, from, to) {
   const fromFactor = factors[from];
   const toFactor = factors[to];
   
-  console.log(`Converting ${value} ${from} to ${to}`);
-  console.log(`fromFactor: ${fromFactor}, toFactor: ${toFactor}`);
   
   if (fromFactor === undefined || toFactor === undefined) {
     throw new Error(`Unsupported unit for type ${type}. From: ${from}, To: ${to}`);
@@ -139,7 +137,6 @@ export async function convertUnits(env, type, value, from, to) {
   const baseValue = value * fromFactor;
   const result = baseValue / toFactor;
   
-  console.log(`baseValue: ${baseValue}, result: ${result}`);
   
   // Round to appropriate precision
   return roundToPrecision(result, 10);
@@ -169,7 +166,7 @@ async function convertCurrency(env, value, from, to) {
     const result = value * rate;
     return roundToPrecision(result, 6);
   } catch (error) {
-    console.error('Currency conversion error:', error);
+    console.error('Currency conversion error');
     throw new Error('Failed to convert currency. Please try again later.');
   }
 }

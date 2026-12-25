@@ -1,3 +1,4 @@
+import { portableTable } from "./privacy.js";
 // D1 export / import — a single ordered JSON document covering every
 // database, downloadable from the settings page and re-importable to
 // restore or merge data.
@@ -13,7 +14,7 @@
 // file is idempotent. Tables without a primary key are skipped — without
 // one there is no safe way to merge.
 
-const D1_BINDINGS = ["timetable", "subjects_data", "school_data", "emails", "settings", "storage"];
+const D1_BINDINGS = ["timetable", "subjects_data", "school_data", "emails", "settings", "storage", "learning"];
 const ROW_LIMIT = 100000;
 const BATCH = 100;
 
@@ -28,13 +29,14 @@ async function dumpDatabaseOrdered(db) {
     .all();
   const out = {};
   for (const { name } of tables ?? []) {
+    if (!portableTable(name)) continue;
     try {
       const { results } = await db
         .prepare(`SELECT * FROM "${name.replace(/"/g, '""')}" LIMIT ${ROW_LIMIT}`)
         .all();
       out[name] = (results ?? []).sort((a, b) => stableRowKey(a).localeCompare(stableRowKey(b)));
     } catch (e) {
-      out[name] = { error: e?.message || String(e) };
+      out[name] = { error: "unavailable" };
     }
   }
   return out;
@@ -48,7 +50,7 @@ export async function ExportFunction(env) {
     try {
       databases[key] = await dumpDatabaseOrdered(db);
     } catch (e) {
-      databases[key] = { error: e?.message || String(e) };
+      databases[key] = { error: "unavailable" };
     }
   }));
   // Insertion order = sorted keys → the serialized JSON is ordered.
@@ -132,6 +134,7 @@ export async function ImportFunction(env, method, body) {
     stats.databases++;
 
     for (const [table, rows] of Object.entries(tables)) {
+      if (!portableTable(table)) { stats.skipped_tables.push("Données techniques ignorées"); continue; }
       if (!Array.isArray(rows)) continue; // { error } entries from a partial dump
       if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(table)) { stats.skipped_tables.push(`${dbName}.${table}: invalid name`); continue; }
       try {
@@ -174,7 +177,7 @@ export async function ImportFunction(env, method, body) {
         stats.tables++;
         stats.rows += writable.length;
       } catch (e) {
-        stats.errors.push(`${dbName}.${table}: ${e?.message || e}`);
+        stats.errors.push(`${dbName}.${table}: import impossible`);
       }
     }
   }

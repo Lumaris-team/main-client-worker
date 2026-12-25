@@ -1,7 +1,7 @@
+import { verifySessionToken } from "./session.js";
 // Auth API: exchanges one-time token for JWT via authentication-client-worker binding
 
 export async function Auth(env, path, method, body, request) {
-  const ip = request.headers.get("CF-Connecting-IP") || "unknown";
 
   // POST /api/auth/exchange  { username, oneTimeToken } -> { jwt, oneTimeToken }
   if (path === "exchange" && method === "POST") {
@@ -24,17 +24,12 @@ export async function Auth(env, path, method, body, request) {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "CF-Connecting-IP": ip,
-          // Cloudflare may rewrite CF-Connecting-IP on service-binding
-          // subrequests — carry the client IP in a private header too so the
-          // auth worker can still match it against the login-time record.
-          "X-Lumaris-Client-IP": ip,
         },
         body: JSON.stringify({ username, oneTimeToken }),
       });
 
       if (!response.ok) {
-        // 404 de l'auth worker = jeton invalide/expiré/ip mismatch — refus
+        // 404 de l'auth worker = jeton invalide/expiré — refus
         // définitif. Toute autre erreur = panne interne → les clients
         // (iOS « rester connecté ») doivent pouvoir les distinguer.
         return { valid: false, reason: response.status === 404 ? "token_invalid" : "auth_worker_error" };
@@ -44,7 +39,7 @@ export async function Auth(env, path, method, body, request) {
       if (!data?.jwt || !data?.oneTimeToken) return { valid: false, reason: "auth_worker_error" };
       return { valid: true, jwt: data.jwt, oneTimeToken: data.oneTimeToken, role: data.role || "student" };
     } catch (e) {
-      console.error("AUTH_WORKER_ERROR:", e);
+      console.error("Authentication unavailable");
       return { valid: false, reason: "auth_worker_error" };
     }
   }
@@ -63,8 +58,6 @@ export async function Auth(env, path, method, body, request) {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "CF-Connecting-IP": ip,
-          "X-Lumaris-Client-IP": ip,
         },
         body: JSON.stringify({ username, oneTimeToken }),
       });
@@ -73,7 +66,7 @@ export async function Auth(env, path, method, body, request) {
       if (!data?.sessionId) return { valid: false, reason: "auth_worker_error" };
       return { valid: true, sessionId: data.sessionId };
     } catch (e) {
-      console.error("AUTH_WORKER_ERROR:", e);
+      console.error("Authentication unavailable");
       return { valid: false, reason: "auth_worker_error" };
     }
   }
@@ -90,8 +83,6 @@ export async function Auth(env, path, method, body, request) {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "CF-Connecting-IP": ip,
-          "X-Lumaris-Client-IP": ip,
         },
         body: JSON.stringify({ sessionId }),
       });
@@ -110,7 +101,7 @@ export async function Auth(env, path, method, body, request) {
         role: data?.role || "student",
       };
     } catch (e) {
-      console.error("AUTH_WORKER_ERROR:", e);
+      console.error("Authentication unavailable");
       return { valid: false, reason: "auth_worker_error" };
     }
   }
@@ -122,123 +113,32 @@ export async function Auth(env, path, method, body, request) {
     const authWorker = env.AUTH_CLIENT_WORKER;
     if (!authWorker) return { valid: false, reason: "binding_missing" };
     try {
-      await authWorker.fetch("https://authentication-client-worker/api/session/revoke", {
+      const response = await authWorker.fetch("https://authentication-client-worker/api/session/revoke", {
         method: "POST",
-        headers: { "Content-Type": "application/json", "CF-Connecting-IP": ip, "X-Lumaris-Client-IP": ip },
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ sessionId }),
       });
-      return { valid: true, revoked: true };
+      return { valid: response.ok, revoked: response.ok };
     } catch (e) {
-      console.error("AUTH_WORKER_ERROR:", e);
+      console.error("Authentication unavailable");
       return { valid: false, reason: "auth_worker_error" };
     }
   }
 
-  // POST /api/auth/verify-jwt  { jwt } -> { valid, payload }
   if (path === "verify-jwt" && method === "POST") {
-    const jwt = String(body?.jwt || "");
-    if (!jwt) {
-      return { valid: false, reason: "missing_jwt" };
-    }
-
-    // Verify JWT locally using same secret as authentication-client-worker
-    try {
-      const parts = jwt.split(".");
-      if (parts.length !== 3) {
-        return { valid: false, reason: "invalid_jwt_format" };
-      }
-
-      // Get JWT secret
-      const jwtSecret = await getJWTSecret(env);
-      if (!jwtSecret) {
-        return { valid: false, reason: "no_secret" };
-      }
-
-      // Verify signature
-      const [headerB64, payloadB64, signatureB64] = parts;
-      const expected = await sign(`${headerB64}.${payloadB64}`, jwtSecret);
-      if (expected !== signatureB64) {
-        return { valid: false, reason: "bad_signature" };
-      }
-
-      const payload = decodeJwtPart(payloadB64);
-      if (!payload || typeof payload !== "object") {
-        return { valid: false, reason: "jwt_parse_error" };
-      }
-      const now = Math.floor(Date.now() / 1000);
-      
-      // A token without a numeric exp never expires — reject it outright.
-      if (typeof payload.exp !== "number" || payload.exp < now) {
-        return { valid: false, reason: "jwt_expired" };
-      }
-
-      return { valid: true, payload };
-    } catch (e) {
-      return { valid: false, reason: "jwt_parse_error" };
-    }
+    const session = await verifySessionToken(env,body?.jwt);
+    if (!session.valid) return {valid:false};
+    const {sub,role,exp} = session.payload;
+    return {valid:true,payload:{sub,role,exp}};
   }
-
-  return { valid: false, reason: "unknown_route" };
-}
-
-// Helper functions for JWT operations
-async function getJWTSecret(env) {
-  const binding = env.JWT_SECRET_KEY;
-  if (typeof binding === "string") return binding;
-  if (binding && typeof binding.get === "function") {
-    try {
-      return await binding.get();
-    } catch (e) {
-      console.error("JWT_SECRET_KEY get error:", e);
-      return null;
-    }
+  if (path === "logout" && method === "POST") {
+    const token = request.headers.get("Authorization")?.match(/^Bearer (.+)$/i)?.[1];
+    const session = await verifySessionToken(env,token);
+    if (!session.valid) return {revoked:false};
+    const response = await env.AUTH_CLIENT_WORKER.fetch("https://authentication-client-worker/api/session/logout",{
+      method:"POST", headers:{"Content-Type":"application/json"},body:JSON.stringify({sid:session.payload.sid})
+    });
+    return {revoked:response.ok};
   }
-  return null;
-}
-
-async function hmacKey(secret) {
-  return crypto.subtle.importKey(
-    "raw",
-    new TextEncoder().encode(secret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign", "verify"],
-  );
-}
-
-async function sign(signingInput, secret) {
-  const key = await hmacKey(secret);
-  const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(signingInput));
-  return bytesToBase64Url(new Uint8Array(sig));
-}
-
-function bytesToBase64Url(bytes) {
-  let binary = "";
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
-function base64UrlToBytes(input) {
-  const pad = input.length % 4 === 0 ? "" : "=".repeat(4 - (input.length % 4));
-  const base64 = input.replace(/-/g, "+").replace(/_/g, "/") + pad;
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return bytes;
-}
-
-function base64UrlToString(input) {
-  return new TextDecoder().decode(base64UrlToBytes(input));
-}
-
-function decodeJwtPart(part) {
-  try {
-    return JSON.parse(base64UrlToString(part));
-  } catch (e) {
-    return null;
-  }
+  return {valid:false};
 }

@@ -86,10 +86,13 @@ export async function renameFileRow(env, oldPath, newPath, newName) {
   if (!env.storage) return;
   const db = env.storage;
   await ensureStorageTables(db);
-  await db
-    .prepare("UPDATE files SET path = ?, name = ? WHERE path = ?")
-    .bind(normalizeSlashes(newPath), String(newName || "").slice(0, 255), normalizeSlashes(oldPath))
-    .run();
+  const previous = normalizeSlashes(oldPath), next = normalizeSlashes(newPath);
+  await db.batch([
+    db.prepare("UPDATE files SET path = ?, name = ? WHERE path = ? AND source = 'mega'")
+      .bind(next, String(newName || "").slice(0,255), previous),
+    db.prepare("UPDATE files SET path = ? || substr(path,length(?) + 1) WHERE instr(path, ?) = 1 AND source = 'mega'")
+      .bind(next,previous,previous+"/")
+  ]);
 }
 
 export async function lookupFiles(env, ids) {
@@ -98,6 +101,11 @@ export async function lookupFiles(env, ids) {
   await ensureStorageTables(db);
   const clean = [...new Set((ids || []).map(String).filter(Boolean))].slice(0, 200);
   if (!clean.length) return { files: [] };
+  if (clean.length > 100) {
+    const first = await lookupFiles(env, clean.slice(0,100));
+    const second = await lookupFiles(env, clean.slice(100));
+    return { files:[...first.files,...second.files] };
+  }
   const placeholders = clean.map(() => "?").join(",");
   const { results } = await db
     .prepare(`SELECT id, path, name, size, last_modified, created, source, remote_path FROM files WHERE id IN (${placeholders})`)
@@ -138,10 +146,14 @@ export async function StorageFunction(env, path, method, body) {
   // body: { file: {id,path,name,size,source,remote_path} } or { files: [...] }
   if (method === "POST" && path === "files/register") {
     const rows = Array.isArray(body?.files) ? body.files : (body?.file ? [body.file] : []);
+    if (!env.storage) throw new Error("Storage unavailable");
+    let registered = 0;
     for (const f of rows.slice(0, 100)) {
-      if (f?.id) await registerFile(env, f);
+      if (!f?.id) continue;
+      await registerFile(env, f);
+      registered++;
     }
-    return { registered: rows.length };
+    return { registered };
   }
   throw new Error("Invalid storage path");
 }

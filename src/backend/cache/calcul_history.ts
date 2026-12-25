@@ -8,7 +8,7 @@ export async function getCalculHistory(env?) {
     const history = await getCacheValue(CALC_HISTORY_KEY);
     return history ? JSON.parse(history) : [];
   } catch (error) {
-    console.error('Error getting calculator history:', error);
+    console.error('Error getting calculator history');
     return [];
   }
 }
@@ -34,7 +34,7 @@ export async function addCalculToHistory(env?, calculation?, result?) {
     await setCacheValue(CALC_HISTORY_KEY, JSON.stringify(history));
     return history;
   } catch (error) {
-    console.error('Error adding to calculator history:', error);
+    console.error('Error adding to calculator history');
     throw error;
   }
 }
@@ -44,7 +44,7 @@ export async function clearCalculHistory(env?) {
     await setCacheValue(CALC_HISTORY_KEY, JSON.stringify([]));
     return [];
   } catch (error) {
-    console.error('Error clearing calculator history:', error);
+    console.error('Error clearing calculator history');
     throw error;
   }
 }

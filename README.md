@@ -139,8 +139,6 @@ compatibility_flags = ["nodejs_compat"]
 [vars]
 MODE = "production"
 SITE = "enabled"
-JWT_SECRET = "your_secure_random_key"
-JWT = "your_secure_random_key"
 ```
 
 ### Database
@@ -266,9 +264,11 @@ This code respects data protection principles:
 
 ## Authentication bootstrap
 
-The Worker must have a persistent secret-store binding named `JWT_SECRET`.
-It is used to sign the short-lived JWT issued after a one-time login token is
-validated. Do not put this value in `wrangler.jsonc` or source control.
+Configure the private service binding `AUTH_CLIENT_WORKER` to the account’s
+authentication worker. It validates sessions and owns the signing secret.
+Deploy these two workers together when migrating to the session registry.
+Keep signing credentials out of the main worker and source control.
+
 - Backup your configuration before modifications
 - Always test changes in local environment
 - Monitor logs to detect anomalies

@@ -647,8 +647,8 @@ async function syncEdHomework(env, row, done) {
   let ad = null;
   try { ad = JSON.parse(row?.additional_data || "{}"); } catch { ad = null; }
   if (!ad || ad.ed_sync !== true) return;
-  const id = String(raw).replace(/\D/g, "");
-  if (!/^\d{5}$/.test(id)) return;
+  const id = String(raw).trim();
+  if (!/^[1-9]\d*$/.test(id) || !Number.isSafeInteger(Number(id))) return;
   try {
     await env.ED_CLIENT.fetch(new Request("https://ed.internal/homeworks", {
       method: "POST",
@@ -656,7 +656,7 @@ async function syncEdHomework(env, row, done) {
       body: JSON.stringify({ id, done: done ? "true" : "false" }),
     }));
   } catch (e) {
-    console.error("ED homework sync failed:", e?.message || e);
+    console.error("ED homework sync failed");
   }
 }
 
