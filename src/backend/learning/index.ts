@@ -15,7 +15,9 @@ const aiProviders = new AsyncLocalStorage<Set<string>>();
 // Provider label for a /run result: prefer the explicit provider field,
 // otherwise infer from the model id (works with older ai-client deploys).
 function providerLabel(res) {
-  if (res?.provider) return res.provider;
+  if (res?.provider) return ({
+    openrouter:"OpenRouter", openai:"OpenAI", anthropic:"Claude", groq:"Groq", gemini:"Gemini", workers:"Workers AI",
+  })[res.provider] || res.provider;
   const m = String(res?.model || "").toLowerCase();
   if (m.startsWith("@cf/")) return "Workers AI";
   if (m.includes("gemini")) return "Gemini";
@@ -186,7 +188,7 @@ async function aiJSON(env, prompt, maxTokens = 8000) {
     parsed = extractJSON(raw);
   }
   if (parsed == null) {
-    console.warn(`aiJSON: unparseable AI response (${String(raw || "").length} chars): ${String(raw || "").slice(0, 300)}`);
+    console.warn("Invalid AI response format");
   }
   return parsed;
 }
@@ -3393,15 +3395,13 @@ async function assistantDumpContext(env, scope, body) {
     const marks = await dumpRows(env.school_data,
       "SELECT mark_id, periode, matiere, titre, note, note_sur, coefficient, date, commentaire, source FROM ed_marks ORDER BY date DESC", [], 400, 120);
     if (marks) parts.push(`=== NOTES & DEVOIRS (ed_marks) ===\n${marks}`);
-    const hw = await dumpRows(env.school_data, "SELECT * FROM homeworks ORDER BY rowid DESC", [], 400, 60);
+    const hw = await dumpRows(env.school_data, "SELECT date,title,subject,done FROM homeworks ORDER BY rowid DESC", [], 400, 60);
     if (hw) parts.push(`=== DEVOIRS (homeworks) ===\n${hw}`);
   } else if (scope === "timetable") {
     const tt = await dumpRows(env.school_data,
       "SELECT id, payload, created_at FROM ed_timetable WHERE id = 1", [], 14000, 1);
     if (tt) parts.push(`=== EMPLOI DU TEMPS (ed_timetable) ===\n${tt}`);
-    const imp = await dumpRows(env.school_data,
-      "SELECT kind, eleve_id, created_at, substr(payload,1,3000) AS payload_excerpt FROM ed_imports ORDER BY id DESC", [], 3200, 3);
-    if (imp) parts.push(`=== DERNIÈRES SYNCS ÉCOLEDIRECTE ===\n${imp}`);
+
   }
 
   // 3) Compact cross-domain listings — the assistant must know about every
@@ -3424,7 +3424,7 @@ async function assistantDumpContext(env, scope, body) {
     const marks = await dumpRows(env.school_data,
       "SELECT mark_id, periode, matiere, titre, note, note_sur, coefficient, date FROM ed_marks ORDER BY date DESC", [], 260, 40);
     if (marks) parts.push(`=== NOTES (extraits) ===\n${marks}`);
-    const hw = await dumpRows(env.school_data, "SELECT * FROM homeworks ORDER BY rowid DESC", [], 260, 30);
+    const hw = await dumpRows(env.school_data, "SELECT date,title,subject,done FROM homeworks ORDER BY rowid DESC", [], 260, 30);
     if (hw) parts.push(`=== DEVOIRS (extraits) ===\n${hw}`);
   }
   if (scope !== "timetable") {

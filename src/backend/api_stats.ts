@@ -19,7 +19,7 @@ export async function StatsFunction(env) {
         bytes: size,
       });
     } catch (error) {
-      console.error(`Error fetching size for ${item.key}:`, error);
+      console.error("Error fetching size");
       results.push({
         key: item.key,
         label: item.label,

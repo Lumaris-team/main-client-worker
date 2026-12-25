@@ -77,8 +77,11 @@ async function changeStudentPassword(env, ip, body) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ value: next }),
   });
-  const data: any = await res.json().catch(() => ({}));
-  if (!res.ok) return { error: "update_failed", detail: data?.error || `HTTP ${res.status}` };
+  if (!res.ok) return {error:"update_failed"};
+  const reset = await env.AUTH_CLIENT_WORKER.fetch("https://authentication-client-worker/api/session/reset", {
+    method:"POST", headers:{"Content-Type":"application/json"}, body:"{}"
+  }).catch(() => null);
+  if (!reset?.ok) return {changed:true, revocationPending:true};
   return { changed: true };
 }
 

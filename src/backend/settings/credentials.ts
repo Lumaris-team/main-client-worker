@@ -22,7 +22,7 @@ export async function CredentialsFunction(env, sub, method, body) {
   if (method === "GET" && (!path || path === "/")) {
     return await updaterFetch(env, "", "GET", undefined);
   }
-  if ((method === "PUT" || method === "POST" || method === "DELETE") && path.startsWith("/")) {
+  if ((method === "PUT" || method === "POST" || method === "DELETE") && /^\/(ed|mega|ai)-client-worker\/[A-Z_]+$/.test(path)) {
     return await updaterFetch(env, path, method, method === "DELETE" ? undefined : body);
   }
   return { error: "method_not_allowed" };

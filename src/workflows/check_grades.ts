@@ -44,7 +44,7 @@ export class CheckGradesWorkflow extends WorkflowEntrypoint {
                     message: `${gradeBrief}: ${gradeTexts} in ${matiere} (Period: ${periode})`
                   });
                 } catch (notifyError) {
-                  console.error(`Notifier failed for ${matiere}:`, notifyError);
+                  console.error("Notifier failed");
                 }
               }
             }
@@ -54,7 +54,7 @@ export class CheckGradesWorkflow extends WorkflowEntrypoint {
       
       return { success: true };
     } catch (error) {
-      console.error("Error in CheckGradesWorkflow:", error);
+      console.error("Error in CheckGradesWorkflow");
       return { success: false, error: error.message };
     }
   }

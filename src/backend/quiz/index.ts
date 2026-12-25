@@ -260,6 +260,20 @@ async function quizCreate(env, body: any, username: string) {
     time_per_question: timeDefault,
   };
 
+  // Accepter les anciens clients sans grader_model uniquement pour les trois
+  // fournisseurs historiques. Valider avant de générer les questions.
+  const graderProvider = String(body?.grader_provider || "").toLowerCase();
+  const explicit = body?.grader_model != null;
+  const graderModel = explicit ? body.grader_model : GRADER_MODELS[graderProvider];
+  if ((explicit || graderProvider) && (
+    !["gemini", "groq", "workers", "openai", "anthropic", "openrouter"].includes(graderProvider)
+    || typeof graderModel !== "string" || !/^[a-zA-Z0-9_@.\/:+-]{1,200}$/.test(graderModel)
+    || graderModel.includes("..")
+  )) return json({ error: "Modèle de correction invalide." }, 400);
+  const graderPlan = graderProvider
+    ? { providers: [{ provider: graderProvider, model: graderModel, use_search: false, halt_on_error: explicit, enabled: true }] }
+    : null;
+
   const raw = await aiRun(env, {
     model: "@cf/openai/gpt-oss-120b",
     prompt: buildQuizPrompt(source.text, opts),
@@ -283,12 +297,6 @@ async function quizCreate(env, body: any, username: string) {
   } catch (e: any) {
     return json({ error: e?.message || "Questions inexploitables." }, 502);
   }
-
-  // Provider de correction des réponses rédigées, choisi à la création.
-  const graderProvider = String(body?.grader_provider || "").toLowerCase();
-  const graderPlan = GRADER_MODELS[graderProvider]
-    ? { providers: [{ provider: graderProvider, model: GRADER_MODELS[graderProvider], use_search: false, halt_on_error: false, enabled: true }] }
-    : null;
 
   const fetchKey = `${crypto.randomUUID()}${crypto.randomUUID()}`;
   const quiz = {

@@ -21,7 +21,7 @@ export async function loginMega(env) {
     try {
       await setCacheValue(STORAGE_CACHE_KEY, "connected", 1800);
     } catch (e) {
-      console.error("Failed to cache storage connection:", e);
+      console.error("Failed to cache storage connection");
     }
     
     return { connected: true };
@@ -29,10 +29,10 @@ export async function loginMega(env) {
     const errorMessage = String(e?.message || "").toLowerCase();
     // Détecter les erreurs de compte bloqué ou de login
     if (errorMessage.includes("locked") || errorMessage.includes("blocked") || errorMessage.includes("suspended")) {
-      console.error("MEGA account appears to be locked:", e);
+      console.error("MEGA account appears to be locked");
       return { connected: false, error: "Account locked or blocked" };
     }
-    console.error("Failed to cache storage connection:", e);
+    console.error("Failed to cache storage connection");
     return { connected: false, error: String(e.message) };
   }
 }
@@ -47,24 +47,21 @@ export async function readAllDays(env) {
 
     for (const day of VALID_DAYS) {
       try {
-        console.log(`Reading ${day} from MEGA...`);
         const subjects = await readDay(env, day);
         allDays[day] = subjects;
-        console.log(`Read ${day} from MEGA:`, subjects);
       } catch (e) {
-        console.error(`Failed to read ${day} from MEGA:`, e);
+        console.error("Failed to read from MEGA");
         allDays[day] = [];
       }
     }
   } catch (e) {
-    console.error("MEGA connection failed:", e);
+    console.error("MEGA connection failed");
     // En cas d'erreur, retourner des tableaux vides
     for (const day of VALID_DAYS) {
       allDays[day] = [];
     }
   }
   
-  console.log("Final allDays:", allDays);
   return allDays;
 }
 
@@ -98,7 +95,7 @@ export async function readAllDaysChecked(env) {
         allChecked[day] = {};
       }
     } catch (e) {
-      console.error(`Day checked cache read failed for ${day}:`, e);
+      console.error("Day checked cache read failed");
       allChecked[day] = {};
     }
   }
@@ -121,7 +118,7 @@ export async function readAllDaysTimerCount(env) {
         allTimerCount[day] = 0;
       }
     } catch (e) {
-      console.error(`Day timer cache read failed for ${day}:`, e);
+      console.error("Day timer cache read failed");
       allTimerCount[day] = 0;
     }
   }
@@ -149,7 +146,7 @@ async function readState(env) {
       return cached;
     }
   } catch (e) {
-    console.error("State cache read failed:", e);
+    console.error("State cache read failed");
   }
 
   try {
@@ -166,7 +163,7 @@ async function readState(env) {
       try {
         await setCacheValue(STATE_CACHE_KEY, result, CACHE_TTL);
       } catch (e) {
-        console.error("State cache write failed:", e);
+        console.error("State cache write failed");
       }
       
       return result;
@@ -193,7 +190,7 @@ async function saveState(env, state) {
   try {
     await setCacheValue(STATE_CACHE_KEY, safeState, CACHE_TTL);
   } catch (e) {
-    console.error("State cache write failed:", e);
+    console.error("State cache write failed");
   }
   
   return result;
@@ -208,7 +205,7 @@ async function getDayChecked(day) {
       return cached;
     }
   } catch (e) {
-    console.error(`Day checked cache read failed for ${day}:`, e);
+    console.error("Day checked cache read failed");
   }
   return {};
 }
@@ -219,7 +216,7 @@ async function saveDayChecked(day, checked) {
   try {
     await setCacheValue(cacheKey, checked, CACHE_TTL);
   } catch (e) {
-    console.error(`Day checked cache write failed for ${day}:`, e);
+    console.error("Day checked cache write failed");
   }
 }
 
@@ -232,7 +229,7 @@ async function getDayTimerCount(day) {
       return cached;
     }
   } catch (e) {
-    console.error(`Day timer cache read failed for ${day}:`, e);
+    console.error("Day timer cache read failed");
   }
   return 0;
 }
@@ -243,7 +240,7 @@ async function saveDayTimerCount(day, count) {
   try {
     await setCacheValue(cacheKey, count, CACHE_TTL);
   } catch (e) {
-    console.error(`Day timer cache write failed for ${day}:`, e);
+    console.error("Day timer cache write failed");
   }
 }
 
@@ -251,33 +248,25 @@ export async function readDay(env, day) {
   const normalized = validateDay(day);
   const fullPath = filePath(normalized);
 
-  console.log(`readDay called for ${day}, normalized: ${normalized}, fullPath: ${fullPath}`);
 
   try {
-    console.log(`Reading from MEGA: ${fullPath}`);
     const result = await megaStateGet(env, fullPath);
-    console.log(`MEGA result for ${day}:`, result, `Type: ${typeof result}`);
     
     if (Array.isArray(result)) {
-      console.log(`Returning array for ${day}:`, result);
       return result;
     }
     if (typeof result === "string" && result.trim()) {
       try {
         const parsed = JSON.parse(result);
-        console.log(`Parsed JSON for ${day}:`, parsed);
         return parsed;
       } catch {
-        console.log(`Failed to parse JSON for ${day}, returning []`);
         return [];
       }
     }
-    console.log(`MEGA result is not array or string for ${day}, returning []`);
     return [];
   } catch (e) {
-    console.error(`Error reading ${day} from MEGA:`, e);
+    console.error("Error reading from MEGA");
     if (e.message.includes("File not found") || e.message.includes("Folder not found")) {
-      console.log(`File not found for ${day}, returning []`);
       return [];
     }
     throw e;
@@ -296,9 +285,8 @@ export async function saveDay(env, day, subjects) {
   const cacheKey = `${CACHE_PREFIX}${normalized}`;
   try {
     await setCacheValue(cacheKey, subjects, CACHE_TTL);
-    console.log(`Cache updated for ${day}:`, subjects);
   } catch (e) {
-    console.error(`Cache write failed for ${day}:`, e);
+    console.error("Cache write failed");
   }
   
   return result;

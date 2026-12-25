@@ -13,7 +13,7 @@ export async function getStorageStats(env) {
       ]
     };
   } catch (error) {
-    console.error("Error fetching storage stats:", error);
+    console.error("Error fetching storage stats");
     return {
       totalBytes: 0,
       capacityGB: 20,

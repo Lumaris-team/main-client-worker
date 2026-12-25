@@ -1,8 +1,5 @@
-// ED full-import trace — when the browser runs the whole ÉcoleDirecte flow
-// itself (console script on ecoledirecte.com) and posts the session plus the
-// raw API payloads back, we keep a copy in school_data.ed_imports so no
-// fetched information is lost even if the worker egress stays blocked.
-
+import { schoolData } from "./privacy.js";
+// Only the last successful import is needed for offline fallback.
 const TABLE_SQL = `CREATE TABLE IF NOT EXISTS ed_imports (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   kind TEXT NOT NULL,
@@ -53,9 +50,7 @@ export async function storeEdImport(env, body) {
   const trace: any = {
     received_at: new Date().toISOString(),
     eleveId: body?.eleveId ?? null,
-    has_token: Boolean(body?.token),
-    informations: stripTeacherNames(body?.informations ?? body?.json ?? null),
-    payloads: stripTeacherNames(body?.payloads ?? null),
+    payloads: stripTeacherNames(schoolData(body?.payloads ?? null)),
   };
   let payload = JSON.stringify(trace);
   if (payload.length > MAX_PAYLOAD) {
@@ -65,9 +60,11 @@ export async function storeEdImport(env, body) {
       informations: null,
     });
   }
-  await db.prepare("INSERT INTO ed_imports (kind, eleve_id, payload, created_at) VALUES ('session_full', ?, ?, ?)")
-    .bind(trace.eleveId != null ? Number(trace.eleveId) : null, payload, new Date().toISOString())
-    .run();
+  await db.batch([
+    db.prepare("INSERT INTO ed_imports (kind, eleve_id, payload, created_at) VALUES ('session_full', ?, ?, ?)")
+      .bind(trace.eleveId != null ? Number(trace.eleveId) : null, payload, new Date().toISOString()),
+    db.prepare("DELETE FROM ed_imports WHERE id < (SELECT MAX(id) FROM ed_imports)")
+  ]);
   return { stored: true };
 }
 
@@ -86,7 +83,7 @@ export async function storeEdTimetable(env, data) {
     // dernier snapshot avec des semaines sans aucun cours.
     const hasCourses = ["semaineA", "semaineB"].some((w) =>
       Object.values<any>(data[w] || {}).some((l) => Array.isArray(l) && l.length > 0));
-    if (hasCourses) payload = data;
+    if (hasCourses || data.weekStart) payload = data;
   } else {
     const raw = Array.isArray(data) ? data
       : Array.isArray(data?.data) ? data.data
@@ -103,7 +100,7 @@ export async function storeEdTimetable(env, data) {
     ).bind(JSON.stringify(stripTeacherNames(payload)), new Date().toISOString()).run();
     return { stored: true };
   } catch (e) {
-    console.error("ed_timetable store failed:", e?.message);
+    console.error("ed_timetable store failed");
     return { error: e?.message };
   }
 }
@@ -118,12 +115,11 @@ export async function getEdSnapshot(env) {
   const out: any = {};
 
   try {
-    const row = await db.prepare("SELECT payload, created_at FROM ed_imports ORDER BY id DESC LIMIT 1").first();
+    const row = await db.prepare("SELECT payload, created_at FROM ed_imports WHERE datetime(created_at) > datetime('now','-7 days') ORDER BY id DESC LIMIT 1").first();
     if (row?.payload) {
       const parsed = JSON.parse(row.payload);
       out.snapshot_at = row.created_at;
-      out.payloads = parsed?.payloads ?? null;
-      out.informations = parsed?.informations ?? null;
+      out.payloads = schoolData(parsed?.payloads ?? null);
     }
   } catch { /* table may not exist yet */ }
 
@@ -131,7 +127,7 @@ export async function getEdSnapshot(env) {
     const row = await db.prepare("SELECT payload, created_at FROM ed_timetable WHERE id = 1").first();
     if (row?.payload) {
       const parsed = JSON.parse(row.payload);
-      if (parsed?.semaineA) {
+      if (parsed?.semaineA || Array.isArray(parsed?.raw)) {
         out.timetable = parsed;
         out.timetable_at = row.created_at;
       }

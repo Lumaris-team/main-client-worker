@@ -1,3 +1,5 @@
+import { privacySettings } from "./backend/settings/privacy.js";
+import { schoolData } from "./backend/database/privacy.js";
 // Workflows
 import { CheckGradesWorkflow } from "./workflows/check_grades.js";
 
@@ -29,7 +31,7 @@ import { CredentialsFunction } from "./backend/settings/credentials.js";
 import { WorkspaceFunction } from "./backend/settings/workspace.js";
 import { AccountFunction } from "./backend/settings/account.js";
   
-import { sendMail } from "./backend/notifications/mail.js";
+import { acceptsFileGrant, acceptTransport, acceptsPublicRoute, apiHeaders, readBody } from "./backend/auth/http.js";
 
 // Keep the storage D1 `files` table in sync with MEGA operations.
 // files.id = MEGA node ID — the value referenced by attachments_id.
@@ -55,131 +57,60 @@ async function syncFilesTable(env, sub, method, body, resp) {
       await renameFileRow(env, oldFull, `files/${newFull}`, body.newName);
     }
   } catch (e) {
-    console.error("syncFilesTable failed:", e?.message || e);
+    console.error("syncFilesTable failed");
   }
 }
 
-async function sendErrorEmail(env, error, context) {
-  try {
-    const rawError = error instanceof Error ? error.stack || error.message : String(error);
-    await sendMail(env, {
-      subject: `Dashboard error: ${context}`,
-      text: `A runtime error occurred while processing the request in the Dashboard application.\n\nContext: ${context}\n\nRaw error:\n${rawError}`,
-    });
-  } catch (mailError) {
-    console.error("Failed to send error email:", mailError);
-  }
-}
-
-// API funtion
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const method = request.method;
     const headers = request.headers
-    let body;
-    const contentType = request.headers.get('content-type') || '';
-    
-    if (contentType.includes('multipart/form-data')) {
-      // Handle FormData (file upload)
-      const formData = await request.formData();
-      body = formData;
-    } else {
-      // Handle JSON
-      try {
-        body = JSON.parse(await request.text());
-      } catch (e) {
-        body = {};
-      }
-    } 
-    
-    // =========================
-    // 📶 MAIN API
-    // =========================
-    /// CORS
-    const corsHeaders = {
-      "Content-Type":
-        "application/json",
-
-      "Access-Control-Allow-Origin":
-        "*",
-
-      "Access-Control-Allow-Methods":
-        "GET, POST, DELETE, PUT, PATCH, OPTIONS",
-
-      "Access-Control-Allow-Headers":
-        "Authorization, Content-Type, Filter, New_Token, New-Token, Accept, *"
-    };
-
-    if (method === "OPTIONS") {
-      return new Response(null, { status: 204, headers: corsHeaders });
-    }
-    
-    // Auth: exchange one-time token for JWT via authentication-client-worker
-    if (url.pathname === "/api/auth/exchange" && method === "POST") {
-      try {
-        const resp = await Auth(env, "exchange", method, body, request);
-        return new Response(JSON.stringify(resp), { headers: corsHeaders });
-      } catch (e) {
-        console.error("AUTH EXCHANGE ERROR:", e?.stack || e);
-        return new Response(JSON.stringify({ valid: false, error: e?.message }), {
-          status: 500,
-          headers: corsHeaders,
-        });
-      }
-    }
-
-    if (url.pathname === "/api/auth/verify-jwt" && method === "POST") {
-      try {
-        const resp = await Auth(env, "verify-jwt", method, body, request);
-        return new Response(JSON.stringify(resp), { headers: corsHeaders });
-      } catch (e) {
-        console.error("JWT VERIFY ERROR:", e?.stack || e);
-        return new Response(JSON.stringify({ valid: false, error: e?.message }), {
-          status: 500,
-          headers: corsHeaders,
-        });
-      }
-    }
-
-    if (url.pathname === "/api/auth/invalidate" && method === "POST") {
-      await caches.default.delete(new Request("https://cache/session_tokens"));
-      return new Response(JSON.stringify({ invalidated: true }), { headers: corsHeaders });
-    }
-
+    const corsHeaders = apiHeaders;
+    const failure = (status, error) => Response.json({error},{status,headers:corsHeaders});
+    if (!acceptTransport(request)) return failure(403,"forbidden");
+    if (method === "OPTIONS") return new Response(null,{status:204,headers:corsHeaders});
     if (url.pathname.startsWith("/api/auth/")) {
+      const path = url.pathname.slice("/api/auth/".length);
+      if (method !== "POST" || !["exchange","verify-jwt","remember","session-resolve","session-revoke","logout"].includes(path)) {
+        return failure(404,"not_found");
+      }
       try {
-        const resp = await Auth(env, url.pathname.slice("/api/auth/".length), method, body, request);
-        return new Response(JSON.stringify(resp), { headers: corsHeaders });
+        const input = await readBody(request,url.pathname);
+        const result = await Auth(env,path,method,input,request);
+        return Response.json(result,{headers:corsHeaders});
       } catch (e) {
-        console.error("AUTH ERROR:", e?.stack || e);
-        await sendErrorEmail(env, e, "AUTH");
-        return new Response(JSON.stringify({ valid: false, error: e?.message }), {
-          status: 500,
-          headers: corsHeaders,
-        });
+        if (e instanceof RangeError) return failure(413,"too_large");
+        if (e instanceof SyntaxError) return failure(400,"invalid_request");
+        return failure(503,"unavailable");
       }
     }
-
 
     if (url.pathname.startsWith("/api/")) {
       // LumaQuiz internals: info/fetch/grade are only reachable through the
       // service-binding hostname ("main-client-worker") — public traffic
       // always arrives on the account workers.dev hostname, so this cannot
       // be spoofed. fetch_key inside the quiz record authenticates each call.
-      const isQuizInternal = url.hostname === "main-client-worker" &&
+      const isQuizInternal = url.origin === "https://main-client-worker" && method === "POST" &&
         ["/api/quiz/info", "/api/quiz/fetch", "/api/quiz/grade"].includes(url.pathname);
       // Every data route requires a valid JWT in the Authorization header.
       // /api/auth/* are intentionally reachable without one (they bootstrap the login + token exchange).
       const authHeader = headers.get("Authorization") || "";
       const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : null;
-      const session = isQuizInternal ? { valid: true, payload: {} } : await verifySessionToken(env, bearer);
-      if (!session.valid) {
-        return new Response(JSON.stringify({ error: "unauthorized", reason: session.reason }), {
-          status: 401,
-          headers: corsHeaders,
-        });
+      const drive = authHeader.startsWith("LumarisFiles ");
+      if (drive) {
+        if (!acceptsFileGrant(url.pathname,method,headers.get("content-type") || "")) return failure(403,"forbidden");
+        try {
+          const check = await env.AUTH_CLIENT_WORKER.fetch("https://authentication-client-worker/api/session/files-check", {
+            method:"POST",body:JSON.stringify({grant:authHeader.slice("LumarisFiles ".length)})
+          });
+          if (!check.ok) return failure(503,"unavailable");
+          if ((await check.json())?.valid !== true) return failure(401,"unauthorized");
+        } catch { return failure(503,"unavailable"); }
       }
+      const session = isQuizInternal || drive ? { valid: true, payload: {} } : await verifySessionToken(env, bearer);
+      if (!session.valid) return session.unavailable ? failure(503,"unavailable") : failure(401,"unauthorized");
+      if (!acceptsPublicRoute(url.pathname,method)) return failure(404,"not_found");
       // Parent sessions (same username, PARENTS_PASSWORD login) are read-only
       // and scoped to what the parents page needs: task/subject lists and the
       // ED read endpoints. Everything else is refused.
@@ -196,17 +127,26 @@ export default {
           });
         }
       }
+      let body;
+      try { body = await readBody(request,url.pathname); }
+      catch (e) { return e instanceof RangeError ? failure(413,"too_large") : failure(400,"invalid_request"); }
       try {
         // Ecole directe paths → proxied to ed-client-worker via service binding
         let resp;
         // Manual school marks live in school_data.ed_marks (local D1) — they
         // must NOT be proxied to ed-client-worker which has no such binding.
-        if (url.pathname === "/api/ed/marks" || url.pathname === "/api/ed/marks/") {
+        if (url.pathname === "/api/files/grant" && method === "POST") {
+          if (!session.payload?.sid || session.payload.role !== "student") return failure(403,"forbidden");
+          const grant = await env.AUTH_CLIENT_WORKER.fetch("https://authentication-client-worker/api/session/files-grant", {
+            method:"POST",body:JSON.stringify({sid:session.payload.sid,previous:typeof body?.previous === "string" ? body.previous : ""})
+          });
+          resp = await grant.json();
+          if (!grant.ok || !resp?.grant) return failure(503,"unavailable");
+        } else if (url.pathname === "/api/ed/marks" || url.pathname === "/api/ed/marks/") {
           resp = await EdMarksFunction(env, method, body);
         } else if (url.pathname === "/api/ed/session/full" && method === "POST") {
           // Browser-driven ED import: forward to ed-client-worker (session
-          // storage + formatted data) AND keep the raw payloads in
-          // school_data.ed_imports as a trace.
+          // storage + formatted data) and retain only the last sanitized snapshot.
           if (!env.ED_CLIENT) throw new Error("ED_CLIENT service binding is not configured");
           const edRes = await env.ED_CLIENT.fetch(new Request("https://ed.internal/session/full", {
             method: "POST",
@@ -223,8 +163,13 @@ export default {
               if (cached) edData.cached = cached;
             } catch { /* snapshot is best-effort */ }
           }
-          try { await storeEdImport(env, body); } catch (e) { console.error("ed_imports trace failed:", e?.message); }
-          try { await storeEdTimetable(env, edData?.data?.timetable?.timetable?.json ?? edData?.data?.timetable); } catch { /* best-effort */ }
+          if (edRes.ok && !edData?.error && !edData?.ed_session_cold) {
+            try { await storeEdImport(env, body); } catch { console.warn("Snapshot unavailable"); }
+          }
+          const grid = edData?.data?.timetable;
+          if (edRes.ok && !edData?.sync?.timetable?.stored && grid?.semaineA && !grid._mirror && !grid.error) {
+            try { await storeEdTimetable(env, grid); } catch { /* best-effort */ }
+          }
           resp = edData;
         } else if (url.pathname.startsWith("/api/ed/")) {
           if (!env.ED_CLIENT) throw new Error("ED_CLIENT service binding is not configured");
@@ -251,6 +196,7 @@ export default {
               const v = dlRes.headers.get(h);
               if (v) dlHeaders.set(h, v);
             }
+            if (dlRes.ok && !dlHeaders.has("Content-Disposition")) dlHeaders.set("Content-Disposition","attachment");
             return new Response(dlRes.body, { status: dlRes.status, headers: dlHeaders });
           }
           // Multipart bodies (files/upload) must be forwarded as FormData —
@@ -267,6 +213,10 @@ export default {
               : isForm ? body : JSON.stringify(body ?? {}),
           }));
           const edData = await edRes.json().catch(() => ({}));
+          if (sub.startsWith("files/")) {
+            if (edData?.ed_session_cold || edData?.qcm_required) return failure(409, "ed_reconnect");
+            if (!edRes.ok || edData?.error) return failure(502, "ed_unavailable");
+          }
           // Session-cold responses carry a structured marker the client needs
           // (native ED login flow) — pass them through instead of throwing,
           // and attach the last-known D1 snapshot so the UI keeps rendering
@@ -284,7 +234,7 @@ export default {
             resp = edData;
             // Keep the processed timetable warm in D1 so a later cold
             // session can still render the planning from the snapshot.
-            if (sub === "timetable" && edData?.semaineA) {
+            if (sub === "timetable" && edData?.semaineA && !edData._mirror && !edData.error) {
               try { await storeEdTimetable(env, edData); } catch { /* best-effort */ }
             }
           }
@@ -293,6 +243,13 @@ export default {
           // the storage D1 keeps the lightweight metadata (id = MEGA node ID)
           if (!env.MEGA_CLIENT) throw new Error("MEGA_CLIENT service binding is not configured");
           const sub = url.pathname.slice("/api/files/".length);
+          if (sub.startsWith("content/") && method === "GET") {
+            const download = await env.MEGA_CLIENT.fetch("https://mega.internal/" + sub);
+            if (!download.ok) return failure(download.status, "download_failed");
+            return new Response(download.body, {headers:{...corsHeaders,
+              "Content-Type":"application/octet-stream","Content-Disposition":"attachment"}});
+          }
+          if (drive && sub === "upload" && !(body instanceof FormData)) return failure(400,"invalid_upload");
           resp = await megaFilesProxy(env, sub, method, body, headers);
           await syncFilesTable(env, sub, method, body, resp);
         } else if (url.pathname.startsWith("/api/storage/")) {
@@ -312,6 +269,8 @@ export default {
           resp = await ExportFunction(env);
         } else if (url.pathname === "/api/settings/import" || url.pathname === "/api/settings/import/") {
           resp = await ImportFunction(env, method, body);
+        } else if (url.pathname === "/api/settings/privacy") {
+          resp = await privacySettings(env,method,body);
         } else if (url.pathname === "/api/settings/stats" || url.pathname === "/api/settings/stats/") {
           resp = await StatsFunction(env);
         } else if (url.pathname === "/api/settings/customization" || url.pathname === "/api/settings/customization/") {
@@ -340,6 +299,11 @@ export default {
         } else if (url.pathname === "/api/learning" || url.pathname === "/api/learning/" || url.pathname.startsWith("/api/learning/")) {
           resp = await LearningFunction(env, url.pathname.slice("/api/learning/".length), method, body, session.payload);
         };
+        if (url.pathname.startsWith("/api/ed/")) resp = schoolData(resp);
+        if (url.pathname.startsWith("/api/ai/") && resp && typeof resp === "object") {
+          delete resp.raw;
+          delete resp.gatewayMetadata;
+        }
         // Return response
         return new Response(JSON.stringify({
           resp
@@ -347,14 +311,8 @@ export default {
           headers: corsHeaders
         })
       } catch (e) {
-        console.error("API ERROR:", e?.stack || e);
-        // await sendErrorEmail(env, e, `API ${url.pathname}`);
-        return new Response(JSON.stringify({
-          error: e?.message,
-        }), {
-          status: 500,
-          headers: corsHeaders
-        });
+        console.error("Account request failed");
+        return failure(500,"service_unavailable");
       }
     }
 
@@ -366,7 +324,7 @@ export default {
     try {
       await env.CHECK_GRADES.create();
     } catch (error) {
-      console.error("Error triggering check_grades workflow:", error);
+      console.error("Error triggering check_grades workflow");
     }
   }
 }

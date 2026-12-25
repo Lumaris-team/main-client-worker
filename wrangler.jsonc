@@ -2,6 +2,7 @@
   "name": "main-client-worker",
   "main": "src/index.ts",
   "compatibility_date": "2026-05-22",
+  "preview_urls": false,
   "workers_dev": true,
   "compatibility_flags": ["nodejs_compat"],
   "durable_objects": {
@@ -73,10 +74,10 @@
     "logs": {
       "enabled": true,
       "head_sampling_rate": 1,
-      "invocation_logs": true
+      "invocation_logs": false
     },
     "traces": {
-      "enabled": true,
+      "enabled": false,
       "head_sampling_rate": 1
     }
   }
