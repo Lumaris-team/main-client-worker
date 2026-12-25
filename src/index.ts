@@ -250,7 +250,13 @@ export default {
               "Content-Type":"application/octet-stream","Content-Disposition":"attachment"}});
           }
           if (drive && sub === "upload" && !(body instanceof FormData)) return failure(400,"invalid_upload");
-          resp = await megaFilesProxy(env, sub, method, body, headers);
+          try {
+            resp = await megaFilesProxy(env, sub, method, body, headers);
+          } catch (e: any) {
+            if (e?.status === 404) return failure(404, "not_found");
+            if (e?.status === 400) return failure(400, "invalid_request");
+            throw e;
+          }
           await syncFilesTable(env, sub, method, body, resp);
         } else if (url.pathname.startsWith("/api/storage/")) {
           resp = await StorageFunction(env, url.pathname.slice("/api/storage/".length), method, body);

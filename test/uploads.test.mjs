@@ -23,3 +23,10 @@ test('MEGA refuses logical failures even with an HTTP 200',async()=>{
   const env={ MEGA_CLIENT: {fetch:async()=>Response.json({success:false,error:'offline'})}};
   await assert.rejects(megaFilesProxy(env,'list','GET'),/offline/);
 });
+
+test('MEGA preserves 404 and 400 statuses on proxied errors',async()=>{
+  for (const status of [400,404]) {
+    const env={ MEGA_CLIENT: {fetch:async()=>Response.json({success:false,error:'missing'},{status})}};
+    await assert.rejects(megaFilesProxy(env,'read/missing','GET'),err=>err.status===status && /missing/.test(err.message));
+  }
+});

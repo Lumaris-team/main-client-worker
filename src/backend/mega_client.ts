@@ -21,7 +21,9 @@ async function megaRequest(env, path, { method = "GET", body }: any = {}) {
   const res = await env.MEGA_CLIENT.fetch(new Request(`https://mega.internal/${path}`, init));
   const data = await res.json().catch(() => ({}));
   if (!res.ok || data?.success === false) {
-    throw new Error(data?.error || `MEGA worker error (${res.status})`);
+    const error = new Error(data?.error || `MEGA worker error (${res.status})`) as Error & { status?: number };
+    if (res.status === 400 || res.status === 404) error.status = res.status;
+    throw error;
   }
   return data;
 }
@@ -75,7 +77,9 @@ export async function megaFilesProxy(env, subPath, method, body, headers) {
   );
   const data = await res.json().catch(() => ({}));
   if (!res.ok || data?.success === false) {
-    throw new Error(data?.error || `MEGA worker error (${res.status})`);
+    const error = new Error(data?.error || `MEGA worker error (${res.status})`) as Error & { status?: number };
+    if (res.status === 400 || res.status === 404) error.status = res.status;
+    throw error;
   }
   return data;
 }
