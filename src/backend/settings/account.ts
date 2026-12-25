@@ -44,6 +44,28 @@ async function readNotifications(db, userId) {
   return { notifications, unread: notifications.filter((n) => !n.read).length };
 }
 
+// Le prénom peut aussi vivre dans le Secrets Store du compte
+// (USER_FIRST_NAME) : valeur initiale tant que le profil n'a jamais
+// été enregistré, puis miroir à chaque sauvegarde via l'UPDATER.
+async function storeFirstName(env) {
+  const binding = env.USER_FIRST_NAME;
+  if (typeof binding === "string") return binding;
+  if (binding && typeof binding.get === "function") {
+    try { return await binding.get(); } catch { /* store indisponible */ }
+  }
+  return "";
+}
+
+async function mirrorFirstNameToStore(env, firstName) {
+  const value = cleanName(firstName);
+  if (!value || !env.UPDATER) return;
+  await env.UPDATER.fetch("https://updater.internal/credentials/store/USER_FIRST_NAME", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ value }),
+  }).catch(() => null);
+}
+
 async function verifyCurrentPassword(env, ip, password) {
   if (!env.AUTH_CLIENT_WORKER) return { ok: false, error: "auth_binding_missing" };
   const res = await env.AUTH_CLIENT_WORKER.fetch("https://authentication-client-worker/api/password/verify", {
@@ -95,7 +117,13 @@ export async function AccountFunction(env, sub, method, body, sessionPayload, ip
     const profileRow = await db.prepare(
       "SELECT first_name, last_name FROM account_profile WHERE user_id = ?"
     ).bind(userId).first();
-    const profile = { first_name: profileRow?.first_name ?? "", last_name: profileRow?.last_name ?? "" };
+    // Repli sur le Secrets Store uniquement si le profil n'a JAMAIS été
+    // enregistré — une fois la page Compte remplie, D1 fait foi (y compris
+    // pour un prénom volontairement vidé).
+    const first_name = profileRow
+      ? (profileRow.first_name ?? "")
+      : await storeFirstName(env);
+    const profile = { first_name, last_name: profileRow?.last_name ?? "" };
     return { profile, ...(await readNotifications(db, userId)) };
   }
 
@@ -110,6 +138,7 @@ export async function AccountFunction(env, sub, method, body, sessionPayload, ip
          last_name = excluded.last_name,
          updated_at = CURRENT_TIMESTAMP`
     ).bind(userId, first_name, last_name).run();
+    await mirrorFirstNameToStore(env, first_name);
     return { profile: { first_name, last_name } };
   }
 
