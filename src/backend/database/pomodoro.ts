@@ -1,5 +1,6 @@
 import { megaStateGet, megaStatePut, megaPing } from "../mega_client.js";
 import { getCacheValue, setCacheValue } from "../cache/index.js";
+import { logWarn, errMsg } from "../../log.js";
 
 const VALID_DAYS = [
   "lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"
@@ -21,7 +22,7 @@ export async function loginMega(env) {
     try {
       await setCacheValue(STORAGE_CACHE_KEY, "connected", 1800);
     } catch (e) {
-      console.error("Failed to cache storage connection");
+      logWarn("pomodoro.cache.failed", { op: "set", key: STORAGE_CACHE_KEY, error: errMsg(e) });
     }
     
     return { connected: true };
@@ -29,10 +30,10 @@ export async function loginMega(env) {
     const errorMessage = String(e?.message || "").toLowerCase();
     // Détecter les erreurs de compte bloqué ou de login
     if (errorMessage.includes("locked") || errorMessage.includes("blocked") || errorMessage.includes("suspended")) {
-      console.error("MEGA account appears to be locked");
+      logWarn("pomodoro.mega.locked", { error: errMsg(e) });
       return { connected: false, error: "Account locked or blocked" };
     }
-    console.error("Failed to cache storage connection");
+    logWarn("pomodoro.login.failed", { error: errMsg(e) });
     return { connected: false, error: String(e.message) };
   }
 }
@@ -50,12 +51,12 @@ export async function readAllDays(env) {
         const subjects = await readDay(env, day);
         allDays[day] = subjects;
       } catch (e) {
-        console.error("Failed to read from MEGA");
+        logWarn("pomodoro.mega.read_day.failed", { day, error: errMsg(e) });
         allDays[day] = [];
       }
     }
   } catch (e) {
-    console.error("MEGA connection failed");
+    logWarn("pomodoro.mega.ping.failed", { error: errMsg(e) });
     // En cas d'erreur, retourner des tableaux vides
     for (const day of VALID_DAYS) {
       allDays[day] = [];
@@ -95,7 +96,7 @@ export async function readAllDaysChecked(env) {
         allChecked[day] = {};
       }
     } catch (e) {
-      console.error("Day checked cache read failed");
+      logWarn("pomodoro.cache.failed", { op: "get", key: cacheKey, error: errMsg(e) });
       allChecked[day] = {};
     }
   }
@@ -118,7 +119,7 @@ export async function readAllDaysTimerCount(env) {
         allTimerCount[day] = 0;
       }
     } catch (e) {
-      console.error("Day timer cache read failed");
+      logWarn("pomodoro.cache.failed", { op: "get", key: cacheKey, error: errMsg(e) });
       allTimerCount[day] = 0;
     }
   }
@@ -146,7 +147,7 @@ async function readState(env) {
       return cached;
     }
   } catch (e) {
-    console.error("State cache read failed");
+    logWarn("pomodoro.cache.failed", { op: "get", key: STATE_CACHE_KEY, error: errMsg(e) });
   }
 
   try {
@@ -163,7 +164,7 @@ async function readState(env) {
       try {
         await setCacheValue(STATE_CACHE_KEY, result, CACHE_TTL);
       } catch (e) {
-        console.error("State cache write failed");
+        logWarn("pomodoro.cache.failed", { op: "set", key: STATE_CACHE_KEY, error: errMsg(e) });
       }
       
       return result;
@@ -190,7 +191,7 @@ async function saveState(env, state) {
   try {
     await setCacheValue(STATE_CACHE_KEY, safeState, CACHE_TTL);
   } catch (e) {
-    console.error("State cache write failed");
+    logWarn("pomodoro.cache.failed", { op: "set", key: STATE_CACHE_KEY, error: errMsg(e) });
   }
   
   return result;
@@ -205,7 +206,7 @@ async function getDayChecked(day) {
       return cached;
     }
   } catch (e) {
-    console.error("Day checked cache read failed");
+    logWarn("pomodoro.cache.failed", { op: "get", key: cacheKey, day, error: errMsg(e) });
   }
   return {};
 }
@@ -216,7 +217,7 @@ async function saveDayChecked(day, checked) {
   try {
     await setCacheValue(cacheKey, checked, CACHE_TTL);
   } catch (e) {
-    console.error("Day checked cache write failed");
+    logWarn("pomodoro.cache.failed", { op: "set", key: cacheKey, day, error: errMsg(e) });
   }
 }
 
@@ -229,7 +230,7 @@ async function getDayTimerCount(day) {
       return cached;
     }
   } catch (e) {
-    console.error("Day timer cache read failed");
+    logWarn("pomodoro.cache.failed", { op: "get", key: cacheKey, day, error: errMsg(e) });
   }
   return 0;
 }
@@ -240,7 +241,7 @@ async function saveDayTimerCount(day, count) {
   try {
     await setCacheValue(cacheKey, count, CACHE_TTL);
   } catch (e) {
-    console.error("Day timer cache write failed");
+    logWarn("pomodoro.cache.failed", { op: "set", key: cacheKey, day, error: errMsg(e) });
   }
 }
 
@@ -265,7 +266,7 @@ export async function readDay(env, day) {
     }
     return [];
   } catch (e) {
-    console.error("Error reading from MEGA");
+    logWarn("pomodoro.mega.read_state.failed", { path: fullPath, error: errMsg(e) });
     if (e.message.includes("File not found") || e.message.includes("Folder not found")) {
       return [];
     }
@@ -286,7 +287,7 @@ export async function saveDay(env, day, subjects) {
   try {
     await setCacheValue(cacheKey, subjects, CACHE_TTL);
   } catch (e) {
-    console.error("Cache write failed");
+    logWarn("pomodoro.cache.failed", { op: "set", key: cacheKey, day: normalized, error: errMsg(e) });
   }
   
   return result;

@@ -2,6 +2,8 @@
 // Tables: tasks, trash_tasks, repeat_tasks (+ events variants).
 // Columns are detected via PRAGMA so schema drift doesn't break writes.
 
+import { logWarn, errMsg } from "../../log.js";
+
 const TABLES = {
   tasks: "tasks",
   trash: "trash_tasks",
@@ -656,7 +658,7 @@ async function syncEdHomework(env, row, done) {
       body: JSON.stringify({ id, done: done ? "true" : "false" }),
     }));
   } catch (e) {
-    console.error("ED homework sync failed");
+    logWarn("tasks.ed_sync.failed", { devoir: id, error: errMsg(e) });
   }
 }
 

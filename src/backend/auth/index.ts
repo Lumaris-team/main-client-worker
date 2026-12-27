@@ -1,4 +1,5 @@
 import { verifySessionToken } from "./session.js";
+import { logError, errMsg } from "../../log.js";
 // Auth API: exchanges one-time token for JWT via authentication-client-worker binding
 
 export async function Auth(env, path, method, body, request) {
@@ -15,7 +16,7 @@ export async function Auth(env, path, method, body, request) {
     // Call authentication-client-worker via service binding
     const authWorker = env.AUTH_CLIENT_WORKER;
     if (!authWorker) {
-      console.error("AUTH_CLIENT_WORKER binding not configured");
+      logError("auth.binding_missing", { op: "exchange" });
       return { valid: false, reason: "binding_missing" };
     }
 
@@ -39,7 +40,7 @@ export async function Auth(env, path, method, body, request) {
       if (!data?.jwt || !data?.oneTimeToken) return { valid: false, reason: "auth_worker_error" };
       return { valid: true, jwt: data.jwt, oneTimeToken: data.oneTimeToken, role: data.role || "student" };
     } catch (e) {
-      console.error("Authentication unavailable");
+      logError("auth.exchange.failed", { error: errMsg(e) });
       return { valid: false, reason: "auth_worker_error" };
     }
   }
@@ -66,7 +67,7 @@ export async function Auth(env, path, method, body, request) {
       if (!data?.sessionId) return { valid: false, reason: "auth_worker_error" };
       return { valid: true, sessionId: data.sessionId };
     } catch (e) {
-      console.error("Authentication unavailable");
+      logError("auth.remember.failed", { error: errMsg(e) });
       return { valid: false, reason: "auth_worker_error" };
     }
   }
@@ -101,7 +102,7 @@ export async function Auth(env, path, method, body, request) {
         role: data?.role || "student",
       };
     } catch (e) {
-      console.error("Authentication unavailable");
+      logError("auth.session_resolve.failed", { error: errMsg(e) });
       return { valid: false, reason: "auth_worker_error" };
     }
   }
@@ -120,7 +121,7 @@ export async function Auth(env, path, method, body, request) {
       });
       return { valid: response.ok, revoked: response.ok };
     } catch (e) {
-      console.error("Authentication unavailable");
+      logError("auth.session_revoke.failed", { error: errMsg(e) });
       return { valid: false, reason: "auth_worker_error" };
     }
   }

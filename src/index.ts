@@ -32,6 +32,7 @@ import { WorkspaceFunction } from "./backend/settings/workspace.js";
 import { AccountFunction } from "./backend/settings/account.js";
   
 import { acceptsFileGrant, acceptTransport, acceptsPublicRoute, apiHeaders, readBody } from "./backend/auth/http.js";
+import { logInfo, logWarn, logError, errMsg, job } from "./log.js";
 
 // Keep the storage D1 `files` table in sync with MEGA operations.
 // files.id = MEGA node ID — the value referenced by attachments_id.
@@ -57,12 +58,11 @@ async function syncFilesTable(env, sub, method, body, resp) {
       await renameFileRow(env, oldFull, `files/${newFull}`, body.newName);
     }
   } catch (e) {
-    console.error("syncFilesTable failed");
+    logWarn("storage.files_sync.failed", { error: errMsg(e) });
   }
 }
 
-export default {
-  async fetch(request, env, ctx) {
+async function handle(request, env, ctx) {
     const url = new URL(request.url);
     const method = request.method;
     const headers = request.headers
@@ -82,6 +82,7 @@ export default {
       } catch (e) {
         if (e instanceof RangeError) return failure(413,"too_large");
         if (e instanceof SyntaxError) return failure(400,"invalid_request");
+        logWarn("auth.request.error", { path, error: errMsg(e) });
         return failure(503,"unavailable");
       }
     }
@@ -164,7 +165,7 @@ export default {
             } catch { /* snapshot is best-effort */ }
           }
           if (edRes.ok && !edData?.error && !edData?.ed_session_cold) {
-            try { await storeEdImport(env, body); } catch { console.warn("Snapshot unavailable"); }
+            try { await storeEdImport(env, body); } catch (e) { logWarn("ed.snapshot.store_failed", { error: errMsg(e) }); }
           }
           const grid = edData?.data?.timetable;
           if (edRes.ok && !edData?.sync?.timetable?.stored && grid?.semaineA && !grid._mirror && !grid.error) {
@@ -261,7 +262,12 @@ export default {
         } else if (url.pathname.startsWith("/api/storage/")) {
           resp = await StorageFunction(env, url.pathname.slice("/api/storage/".length), method, body);
         } else if (url.pathname.startsWith("/api/ai/")) {
-          // AI lives in ai-client-worker via the AI_CLIENT service binding
+          // AI lives in ai-client-worker via the AI_CLIENT service binding.
+          // userId permet au worker IA de charger les préférences par
+          // utilisateur (ex. priorité des modèles pour les titres).
+          if (method === "POST" && body && typeof body === "object" && !Array.isArray(body) && body.userId == null) {
+            body.userId = session.payload?.sub || session.payload?.username || null;
+          }
           resp = await aiProxy(env, url.pathname.slice("/api/ai/".length), method, body, headers, url.search);
         } else if (url.pathname.startsWith("/api/pomodoro/")) {
           resp = await Pomodoro(env, url.pathname.slice("/api/pomodoro/".length), method, body);
@@ -317,21 +323,34 @@ export default {
           headers: corsHeaders
         })
       } catch (e) {
-        console.error("Account request failed");
+        logError("api.request.error", { path: url.pathname, method, error: errMsg(e) });
         return failure(500,"service_unavailable");
       }
     }
 
     return new Response("Not found", { status: 404 });
+}
+
+export default {
+  async fetch(request, env, ctx) {
+    const t0 = Date.now();
+    const path = new URL(request.url).pathname;
+    try {
+      const res = await handle(request, env, ctx);
+      logInfo("http.request", { method: request.method, path, status: res.status, ms: Date.now() - t0 });
+      return res;
+    } catch (e) {
+      logError("http.request.failed", { method: request.method, path, error: errMsg(e), ms: Date.now() - t0 });
+      return Response.json({ error: "service_unavailable" }, { status: 500, headers: apiHeaders });
+    }
   },
 
   async scheduled(event, env, ctx) {
     // Déclencher le workflow check_grades
-    try {
-      await env.CHECK_GRADES.create();
-    } catch (error) {
-      console.error("Error triggering check_grades workflow");
-    }
+    ctx.waitUntil(
+      job("check-grades-trigger", () => env.CHECK_GRADES.create())
+        .catch((error) => logError("workflow.trigger.failed", { workflow: "check_grades", error: errMsg(error) }))
+    );
   }
 }
 

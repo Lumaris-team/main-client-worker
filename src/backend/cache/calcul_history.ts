@@ -1,4 +1,5 @@
 import { getCacheValue, setCacheValue } from "./index.js";
+import { logWarn, errMsg } from "../../log.js";
 
 const CALC_HISTORY_KEY = 'calculator_history';
 const MAX_HISTORY_SIZE = 30;
@@ -8,7 +9,7 @@ export async function getCalculHistory(env?) {
     const history = await getCacheValue(CALC_HISTORY_KEY);
     return history ? JSON.parse(history) : [];
   } catch (error) {
-    console.error('Error getting calculator history');
+    logWarn("cache.calc_history.failed", { op: "get", error: errMsg(error) });
     return [];
   }
 }
@@ -34,7 +35,7 @@ export async function addCalculToHistory(env?, calculation?, result?) {
     await setCacheValue(CALC_HISTORY_KEY, JSON.stringify(history));
     return history;
   } catch (error) {
-    console.error('Error adding to calculator history');
+    logWarn("cache.calc_history.failed", { op: "add", error: errMsg(error) });
     throw error;
   }
 }
@@ -44,7 +45,7 @@ export async function clearCalculHistory(env?) {
     await setCacheValue(CALC_HISTORY_KEY, JSON.stringify([]));
     return [];
   } catch (error) {
-    console.error('Error clearing calculator history');
+    logWarn("cache.calc_history.failed", { op: "clear", error: errMsg(error) });
     throw error;
   }
 }

@@ -1,5 +1,6 @@
 import { WorkflowEntrypoint } from "cloudflare:workers";
 import { sendNotifierMessage } from "../backend/notifications/notifier.js";
+import { logWarn, logError, errMsg } from "../log.js";
 
 export class CheckGradesWorkflow extends WorkflowEntrypoint {
   async run(event, step) {
@@ -44,7 +45,7 @@ export class CheckGradesWorkflow extends WorkflowEntrypoint {
                     message: `${gradeBrief}: ${gradeTexts} in ${matiere} (Period: ${periode})`
                   });
                 } catch (notifyError) {
-                  console.error("Notifier failed");
+                  logWarn("grades.notify.failed", { error: errMsg(notifyError) });
                 }
               }
             }
@@ -54,7 +55,7 @@ export class CheckGradesWorkflow extends WorkflowEntrypoint {
       
       return { success: true };
     } catch (error) {
-      console.error("Error in CheckGradesWorkflow");
+      logError("workflow.check_grades.failed", { error: errMsg(error) });
       return { success: false, error: error.message };
     }
   }

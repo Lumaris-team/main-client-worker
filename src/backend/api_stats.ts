@@ -1,4 +1,5 @@
 import { megaStats } from "./mega_client.js";
+import { logWarn, errMsg } from "../log.js";
 
 const STORAGE_PATHS = [
   { key: "files/", label: "Files" },
@@ -19,7 +20,7 @@ export async function StatsFunction(env) {
         bytes: size,
       });
     } catch (error) {
-      console.error("Error fetching size");
+      logWarn("stats.size.failed", { key: item.key, error: errMsg(error) });
       results.push({
         key: item.key,
         label: item.label,

@@ -7,6 +7,7 @@ import {
   ensureChapterColumns, normalizeFlashcards, parseCourseDays, serializeCourseDays,
 } from "../database/subjects.js";
 import { aiRequestCtx, workspaceContext, searchInstances } from "./context.js";
+import { logWarn, errMsg } from "../../log.js";
 
 // Per-request set of AI providers that actually served a call — surfaced to
 // the frontend as `ai_providers` so the UI can show which engine answered.
@@ -188,7 +189,7 @@ async function aiJSON(env, prompt, maxTokens = 8000) {
     parsed = extractJSON(raw);
   }
   if (parsed == null) {
-    console.warn("Invalid AI response format");
+    logWarn("learning.ai_parse.empty", { context: "course_fields" });
   }
   return parsed;
 }
@@ -570,8 +571,8 @@ FORMAT CONTRACT (the frontend renders exactly this — follow it strictly):
     // definitions always.
     const chRow = await getChapter(env, job.lesson_id).catch(() => null);
     const hasDiagram = !!(chRow?.diagram && String(chRow.diagram).trim() && String(chRow.diagram).trim() !== "null");
-    try { await chapterVisuals(env, job.lesson_id, { diagram: payload.with_diagram !== false || hasDiagram }); } catch {}
-    try { await chapterLexicon(env, job.lesson_id); } catch {}
+    try { await chapterVisuals(env, job.lesson_id, { diagram: payload.with_diagram !== false || hasDiagram }); } catch (e) { logWarn("learning.enrich.failed", { op: "visuals", lesson: job.lesson_id, error: errMsg(e) }); }
+    try { await chapterLexicon(env, job.lesson_id); } catch (e) { logWarn("learning.enrich.failed", { op: "lexicon", lesson: job.lesson_id, error: errMsg(e) }); }
   }
   return { section: i, done: true, progress: progressOf(payload), status: allDone ? "done" : "running" };
 }
@@ -878,12 +879,12 @@ Rules:
     });
     const merged = [...existing, ...fresh];
     await updateChapter(env, body.lesson_id, { flashcards: JSON.stringify({ ...(previous || {}), cards: merged, generated_at: new Date().toISOString() }) });
-    try { await chapterVisuals(env, body.lesson_id); } catch {}
+    try { await chapterVisuals(env, body.lesson_id); } catch (e) { logWarn("learning.enrich.failed", { op: "visuals", lesson: body.lesson_id, error: errMsg(e) }); }
     return { count: merged.length, added: fresh.length };
   }
 
   await updateChapter(env, body.lesson_id, { flashcards: JSON.stringify({ cards, generated_at: new Date().toISOString() }) });
-  try { await chapterVisuals(env, body.lesson_id); } catch {}
+  try { await chapterVisuals(env, body.lesson_id); } catch (e) { logWarn("learning.enrich.failed", { op: "visuals", lesson: body.lesson_id, error: errMsg(e) }); }
   return { count: cards.length };
 }
 
@@ -3305,8 +3306,8 @@ ${clip(ch.teacher_notes, 4000) || "(none)"}`;
 
   // Course content changed → rebuild mind map + diagram visuals + definitions.
   if (fields.body) {
-    try { await chapterVisuals(env, body.lesson_id); } catch {}
-    try { await chapterLexicon(env, body.lesson_id); } catch {}
+    try { await chapterVisuals(env, body.lesson_id); } catch (e) { logWarn("learning.enrich.failed", { op: "visuals", lesson: body.lesson_id, error: errMsg(e) }); }
+    try { await chapterLexicon(env, body.lesson_id); } catch (e) { logWarn("learning.enrich.failed", { op: "lexicon", lesson: body.lesson_id, error: errMsg(e) }); }
   }
 
   return {

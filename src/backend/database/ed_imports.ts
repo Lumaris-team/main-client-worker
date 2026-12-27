@@ -1,4 +1,5 @@
 import { schoolData } from "./privacy.js";
+import { logWarn, errMsg } from "../../log.js";
 // Only the last successful import is needed for offline fallback.
 const TABLE_SQL = `CREATE TABLE IF NOT EXISTS ed_imports (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -100,7 +101,7 @@ export async function storeEdTimetable(env, data) {
     ).bind(JSON.stringify(stripTeacherNames(payload)), new Date().toISOString()).run();
     return { stored: true };
   } catch (e) {
-    console.error("ed_timetable store failed");
+    logWarn("ed.timetable.store_failed", { error: errMsg(e) });
     return { error: e?.message };
   }
 }

@@ -2,11 +2,11 @@
 // These are grades entered by hand in the workspace Notes tab; they complement
 // the live ÉcoleDirecte feed (/api/ed/grades) and feed the local averages.
 //
-// Columns: mark_id, periode (trimestre1|trimestre2|trimestre3|examen_blanc|annee),
+// Columns: mark_id, periode (trimestre1-3|semestre1-2|examen_blanc|annee),
 // matiere, titre, note, note_sur, coefficient, non_significatif, date,
 // date_saisie, classe_moyenne, classe_min, classe_max, commentaire
 
-const PERIODS = new Set(["trimestre1", "trimestre2", "trimestre3", "examen_blanc", "annee"]);
+const PERIODS = new Set(["trimestre1", "trimestre2", "trimestre3", "semestre1", "semestre2", "examen_blanc", "annee"]);
 
 const MARK_FIELDS = [
   "periode", "matiere", "titre", "note", "note_sur", "coefficient",

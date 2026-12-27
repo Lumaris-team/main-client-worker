@@ -1,5 +1,6 @@
 import { aiLimits } from "../ai_client.js";
 import { getStorageStats } from "../database/storage_stats.js";
+import { logWarn, errMsg } from "../../log.js";
 
 // Every D1 database with its logical (user-facing) name — never the raw
 // binding name. `timetable` holds tasks/events/lookups, `school_data` is
@@ -96,7 +97,7 @@ async function getD1Stats(env) {
       try {
         [bytes, dbTables] = await Promise.all([d1SizeBytes(db), d1TableSizes(db)]);
       } catch (error) {
-        console.error("Error sizing D1");
+        logWarn("settings.stats.d1_size_failed", { error: errMsg(error) });
       }
     }
     totalBytes += bytes;
@@ -132,7 +133,7 @@ export async function StatsFunction(env) {
       d1: d1Stats
     };
   } catch (error) {
-    console.error("Error fetching stats");
+    logWarn("settings.stats.fetch_failed", { error: errMsg(error) });
     return {
       ai: {
         daily: {

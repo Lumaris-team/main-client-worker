@@ -6,6 +6,7 @@
 // POST   /api/settings/account/notifications/read → { id } | { all: true }
 // DELETE /api/settings/account/notifications      → { id }
 // POST   /api/settings/account/password           → { current, next }
+// POST   /api/settings/account/logins              → { cursor?, limit? }
 //
 // Le mot de passe n'est jamais stocké ici : on vérifie l'actuel via
 // authentication-client-worker (route interne), puis l'updater écrit la
@@ -166,6 +167,23 @@ export async function AccountFunction(env, sub, method, body, sessionPayload, ip
 
   if (method === "POST" && path === "/password") {
     return changeStudentPassword(env, ip, body);
+  }
+
+  // Historique des connexions : relaye à authentication-client-worker via
+  // le service binding, filtré sur l'utilisateur de la session.
+  if (method === "POST" && path === "/logins") {
+    if (!env.AUTH_CLIENT_WORKER) return { error: "auth_binding_missing" };
+    const res = await env.AUTH_CLIENT_WORKER.fetch("https://authentication-client-worker/api/logins", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        cursor: typeof body?.cursor === "string" ? body.cursor : null,
+        limit: typeof body?.limit === "number" ? body.limit : 20,
+        account: userId,
+      }),
+    }).catch(() => null);
+    if (!res?.ok) return { error: "auth_unavailable" };
+    return res.json();
   }
 
   return { error: "method_not_allowed" };

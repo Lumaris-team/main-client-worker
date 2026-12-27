@@ -9,6 +9,8 @@
 //        Chaque écriture conserve l'ancienne valeur dans older_choice
 //        (permet au frontend de proposer « revenir en arrière »).
 
+import { logWarn, errMsg } from "../../log.js";
+
 // Registre des préférences connues : clé → défauts usine par mode.
 // `active` = valeur courante ; default_light/default_dark = valeurs d'usine
 // selon le thème (utilisées par le reset et le changement de mode).
@@ -98,7 +100,7 @@ async function getCustomizationSettings(env) {
     }
     return { settings };
   } catch (error) {
-    console.error("Error fetching customization settings");
+    logWarn("settings.customization.fetch_failed", { error: errMsg(error) });
     return { error: "failed_to_fetch_settings" };
   }
 }
@@ -141,7 +143,7 @@ async function setCustomizationSettings(env, settings) {
 
     return { settings: saved };
   } catch (error) {
-    console.error("Error saving customization settings");
+    logWarn("settings.customization.save_failed", { error: errMsg(error) });
     return { error: "failed_to_save_settings" };
   }
 }
