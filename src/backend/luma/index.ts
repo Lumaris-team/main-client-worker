@@ -28,12 +28,29 @@ function allowedColumns(database: string, table: string) {
   const meta = lumaTable(database, table);
   return meta ? meta.columns.filter(column => !SENSITIVE_COLUMN.test(column.name)) : [];
 }
-function initialCatalog() {
-  return LUMA_DATABASES.map(db => ({
-    database: db.name,
-    description: db.description,
-    tables: db.tables.map(table => ({ name: table.name, description: table.description })),
-  }));
+function databaseCatalog() {
+  return LUMA_DATABASES.map(db => ({ database: db.name, description: db.description }));
+}
+function selectedDatabaseCatalog(action: any) {
+  const requested = Array.isArray(action?.databases) ? action.databases.slice(0, 2) : [];
+  const selected: any[] = [];
+  const seen = new Set<string>();
+  for (const raw of requested) {
+    const name = String(raw || "");
+    const db = LUMA_DATABASES.find(item => item.name === name);
+    if (!db || seen.has(name)) continue;
+    selected.push({
+      database: db.name,
+      description: db.description,
+      tables: db.tables.map(table => ({
+        name: table.name,
+        description: table.description,
+        available: schemaFor(db.name, table.name) !== null,
+      })),
+    });
+    seen.add(name);
+  }
+  return selected;
 }
 function schemaFor(database: string, table: string) {
   // The internal state and confirmation queue must never be exposed as tools.
@@ -64,16 +81,16 @@ async function callLuma(env: any, path: string, method: string, body?: any) {
   return data;
 }
 
-function selectedSchemas(action: any) {
+function selectedSchemas(action: any, allowedDatabases: Set<string>) {
   const requested = Array.isArray(action?.tables) ? action.tables.slice(0, 2) : [];
   const selected: any[] = [];
   const seen = new Set<string>();
   for (const item of requested) {
     const database = String(item?.database || "");
     const table = String(item?.table || "");
-    const key = `${database}.${table}`;
+    const key = [database, table].join(".");
     const descriptor = schemaFor(database, table);
-    if (descriptor && !seen.has(key)) { selected.push(descriptor); seen.add(key); }
+    if (allowedDatabases.has(database) && descriptor && !seen.has(key)) { selected.push(descriptor); seen.add(key); }
   }
   return selected;
 }
@@ -223,12 +240,25 @@ async function turn(env: any, body: any, userId: string) {
   const text = typeof body?.text === "string" ? body.text.trim() : "";
   if (!text || text.length > 5000) throw new Error("invalid_turn");
   if (!env.luma_data?.prepare) throw new Error("luma_database_unavailable");
-  let action = await callLuma(env, "/turn", "POST", { user_id: userId, text, catalog: initialCatalog() });
+  let action = await callLuma(env, "/turn", "POST", { user_id: userId, text, catalog: databaseCatalog() });
   const events: any[] = [];
   let selected: any[] = [];
+  let allowedDatabases = new Set<string>();
   for (let count = 0; count < 5; count++) {
+    if (action.type === "inspect_databases") {
+      const databases = selectedDatabaseCatalog(action);
+      if (!databases.length) return { text: "Je ne trouve pas les espaces de données nécessaires. Peux-tu préciser ce que tu veux consulter ?", events };
+      allowedDatabases = new Set(databases.map(item => item.database));
+      if (action.speech) events.push({ phase: "analyse", text: String(action.speech).slice(0, 220) });
+      action = await callLuma(env, "/continue", "POST", {
+        user_id: userId,
+        turn_id: action.turn_id,
+        result: { type: "tables", databases },
+      });
+      continue;
+    }
     if (action.type === "inspect") {
-      selected = selectedSchemas(action);
+      selected = selectedSchemas(action, allowedDatabases);
       if (!selected.length) return { text: "Je ne trouve pas les tables nécessaires. Peux-tu préciser ce que tu veux consulter ?", events };
       if (action.speech) events.push({ phase: "analyse", text: String(action.speech).slice(0, 220) });
       action = await callLuma(env, "/continue", "POST", { user_id: userId, turn_id: action.turn_id, result: { type: "schemas", tables: selected } });
