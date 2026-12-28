@@ -499,14 +499,14 @@ export async function TasksFunction(env, subpath, method, body, session) {
     }
 
     case "ed-homeworks": {
-      // ED devoirs mirrored into school_data.homeworks by the ED sync cycle —
+      // ED devoirs mirrored into school_data.ed_homeworks by the ED sync cycle —
       // readable without a live ÉcoleDirecte session (cold-session safe).
       const sdb = env.school_data;
       if (!sdb) return { homeworks: [] };
       try {
         const { results } = await sdb.prepare(
           `SELECT id_devoir, date, title, subject, done, deleted
-           FROM homeworks WHERE deleted = 0 ORDER BY date LIMIT 500`
+           FROM ed_homeworks WHERE deleted = 0 ORDER BY date LIMIT 500`
         ).all();
         return { homeworks: results || [] };
       } catch {

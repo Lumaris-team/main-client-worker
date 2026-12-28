@@ -49,7 +49,7 @@ function normalizeSlashes(p) {
 // path stored in DB is lumaris/-relative, e.g. "files/attachments/tasks/x.pdf"
 // source: "mega" (default, id = MEGA node id) or "ed" (id = ED UNC path,
 // remote_path = same UNC — the deep reference ED needs for download).
-export async function registerFile(env, { id, path, name, size, source = "mega", remote_path = null }) {
+export async function registerFile(env, { id, path, name, size, last_modified = null, modified = null, source = "mega", remote_path = null }) {
   if (!env.storage || !id) return;
   const db = env.storage;
   await ensureStorageTables(db);
@@ -68,7 +68,9 @@ export async function registerFile(env, { id, path, name, size, source = "mega",
          remote_path = excluded.remote_path`
     )
     .bind(
-      String(id), cleanPath, cleanName, Number(size) || 0, new Date().toISOString(),
+      String(id), cleanPath, cleanName, Number(size) || 0,
+      typeof (last_modified || modified) === "string" && String(last_modified || modified).length <= 64
+        ? String(last_modified || modified) : new Date().toISOString(),
       source === "ed" ? "ed" : "mega",
       remote_path ? String(remote_path) : null
     )

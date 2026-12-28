@@ -33,7 +33,6 @@ const TABLE_LABELS = {
   attention: "Niveaux d'attention",
   folders: "Dossiers",
   templates: "Templates",
-  homeworks: "Devoirs",
   marks: "Notes",
   timetable_mirror: "Emploi du temps (ED)",
   ed_homeworks: "Devoirs (ED)",

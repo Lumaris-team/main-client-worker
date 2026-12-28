@@ -206,14 +206,14 @@ try {
 
 ### ÉcoleDirecte Service (via `ed-client-worker`)
 
-**Purpose**: proxy to the dedicated `ed-client-worker`, which owns the whole
-ÉcoleDirecte session (login, cookies, token cache, 2FA QCM relay).
+**Purpose**: provide sanitized account mirrors for feeds fetched directly
+from ÉcoleDirecte on the user's device.
 
 **Key Functions**:
 - `/api/ed/*` requests are forwarded to `env.ED_CLIENT.fetch(...)` — a service
   binding declared in `wrangler.jsonc` (`services: [{ binding: "ED_CLIENT",
   service: "ed-client-worker" }]`)
-- The `check_grades` workflow calls `env.ED_CLIENT` directly for `new-grades`
+- The `check_grades` workflow reads imported `new-grades` through the service binding
 
 See the `ed-client-worker` repository for the ED API surface and docs.
 
@@ -338,51 +338,18 @@ Unified AI chat interface
 }
 ```
 
-### ÉcoleDirecte Endpoints
+### ÉcoleDirecte endpoints
 
-#### GET `/api/ed/info`
-Get student information
+The device connects directly to ÉcoleDirecte. Lumaris stores sanitized
+grades, homework and timetable feeds in per-account D1 mirrors.
 
-**Headers**:
-```
-filter: true/false
-new_token: true/false
-```
-
-**Response**:
-```json
-{
-  "student": {
-    "id": "student_id",
-    "name": "Student Name",
-    "class": "Class Name",
-    "school": "School Name"
-  }
-}
-```
-
-#### GET `/api/ed/grades`
-Get student grades
-
-**Headers**:
-```
-filter: true/false
-```
-
-**Response**:
-```json
-{
-  "grades": [
-    {
-      "subject": "Mathematics",
-      "grade": 18.5,
-      "coefficient": 2,
-      "date": "2024-01-15",
-      "teacher": "Teacher Name"
-    }
-  ]
-}
-```
+- POST /api/ed/import accepts filtered feeds from the signed-in student.
+- GET /api/ed/grades, /averages, /new-grades, /homeworks, /timetable and
+  /subjects reads the account mirrors.
+- POST /api/ed/homeworks/done updates the Lumaris mirror after the device
+  updates the homework directly on ÉcoleDirecte.
+- GET /api/ed/marks and its write methods manage Lumaris-only manual marks.
+- /api/ed/files/* is retired; file contents and operations run on the device.
 
 ### Database Endpoints
 

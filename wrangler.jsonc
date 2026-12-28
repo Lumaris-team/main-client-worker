@@ -16,10 +16,8 @@
     // Ajouter le secret Wrangler LUMAQUIZ_DIRECTORY_KEY partagé avec main-website.
     "LUMAQUIZ_SITE": "https://lumaris.fr.eu.org"
   },
-  // ÉcoleDirecte credentials live on ed-client-worker (ED_USERNAME /
-  // ED_PASSWORD set directly on that worker) and MEGA credentials on
-  // mega-client-worker (MEGA_EMAIL / MEGA_PASSWORD) — this worker only
-  // proxies through service bindings.
+  // ÉcoleDirecte is contacted by the user's device; filtered feeds are sent
+  // to its mirror worker. MEGA traffic uses its own service binding.
   "env": {
     "production": {
       "vars": {

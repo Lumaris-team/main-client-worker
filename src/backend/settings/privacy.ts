@@ -17,8 +17,13 @@ export async function privacySettings(env, method, body) {
       ON CONFLICT(id) DO UPDATE SET homework_ai=excluded.homework_ai,updated_at=CURRENT_TIMESTAMP`)
       .bind(body.homeworkAI ? 1 : 0).run();
   } else if (method === "DELETE" && body?.scope === "ed_snapshot") {
-    const exists = await db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='ed_imports'").first();
-    if (exists) await db.prepare("DELETE FROM ed_imports").run();
+    for (const [table, sql] of [
+      ["ed_timetable", "DELETE FROM ed_timetable"],
+      ["ed_homeworks", "DELETE FROM ed_homeworks"],
+      ["ed_marks", "DELETE FROM ed_marks WHERE source = 'ed'"],
+    ]) {
+      try { await db.prepare(sql).run(); } catch { /* mirror not created yet */ }
+    }
     return {cleared:true};
   } else if (method !== "GET") return {error:"invalid_request"};
   const row = await db.prepare("SELECT homework_ai,updated_at FROM privacy_choices WHERE id=1").first();

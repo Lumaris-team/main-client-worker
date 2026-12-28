@@ -102,7 +102,7 @@ try {
 ```javascript
 const newGrades = await step.do("fetch-new-grades", async () => {
   const res = await env.ED_CLIENT.fetch(new Request("https://ed.internal/new-grades", {
-    headers: { "filter": "true", "new_token": "false" }
+    headers: { "filter": "true" }
   }));
   if (!res.ok) throw new Error(`ed-client-worker error (${res.status})`);
   return await res.json();
@@ -110,8 +110,8 @@ const newGrades = await step.do("fetch-new-grades", async () => {
 ```
 
 **Process**:
-- Calls ed-client-worker (`new-grades`) via the `ED_CLIENT` service binding
-- The ED worker owns login, token cache and the 2FA QCM relay
+- Reads the imported `new-grades` mirror via the `ED_CLIENT` service binding
+- The device owns ED login; this workflow reads only imported, filtered mirrors
 - Returns structured grade data by period and subject
 
 #### Step 2: Send Notifications

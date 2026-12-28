@@ -133,8 +133,8 @@ The backend follows a service-oriented architecture:
 - Usage tracking and limits
 
 **School Integration (via `ed-client-worker`):**
-- Grade retrieval, homework and timetable are proxied to the dedicated
-  `ed-client-worker` through the `ED_CLIENT` service binding (`/api/ed/*`)
+- The device contacts ÉcoleDirecte and posts filtered feeds to the `ED_CLIENT`
+- Grade, homework and timetable reads use per-account sanitized mirrors
 
 **Database Operations (`database/`):**
 - D1 database queries

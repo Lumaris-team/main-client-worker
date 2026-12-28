@@ -50,6 +50,14 @@ const COMPONENTS = [
 // Interactive formats reuse the activity component renderers; the display-only
 // formats are presentation variants that still take a free-text answer.
 const DISPLAY_FORMATS = ["RichText", "BigText", "DataTable", "Image"];
+
+const COURSE_MATH_FORMAT = `MATHEMATICS FORMAT (standard LaTeX supported by KaTeX):
+- Put every mathematical expression, formula, calculation and equation inside inline \\(...\\) or display \\[...\\] delimiters. Put display math on its own lines. Match every delimiter; never leave a raw or half-open math marker.
+- Use proper grouped scripts: x_{n+1}, a^{n+1}, f_{k+1}; use \\frac{a}{b}, \\sqrt{x}, and parentheses/brackets that make the order unambiguous. Never approximate fractions, powers or indices with plain text or Unicode superscripts.
+- Write number sets with blackboard bold when they denote sets: \\mathbb{N}, \\mathbb{Z}, \\mathbb{D}, \\mathbb{Q}, \\mathbb{R}, \\mathbb{C}; use \\in, \\notin, \\subseteq, \\cup, \\cap, \\forall and \\exists where needed. State the domain and conditions alongside the result.
+- Use standard commands for functions, limits, derivatives, integrals, vectors and geometry: \\sin, \\cos, \\ln, \\lim_{x\\to a}, f'(x), \\frac{\\mathrm{d}f}{\\mathrm{d}x}, \\int_a^b f(x)\\,\\mathrm{d}x, \\vec{u}, \\overrightarrow{AB}. Put units in \\mathrm{...} and explanatory words in \\text{...}.
+- Use braces for multi-character scripts, correct relation and operation symbols, and French decimal commas as 3{,}14. Keep one transformation per displayed equation when explaining a calculation, then state the result and its conditions.
+- Preserve the source's mathematical meaning and assumptions exactly. Repair only clear OCR/typing damage; never invent missing values, hypotheses, equalities or proof steps.`;
 const INTERACTIVE_FORMATS = new Set(COMPONENTS);
 const QUESTION_FORMATS = [...DISPLAY_FORMATS, ...COMPONENTS];
 
@@ -377,6 +385,28 @@ async function latestCourseJob(env, lessonId) {
   ).bind(Number(lessonId)).first();
 }
 
+export async function insertGenerationJob(env, lessonId, payload) {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const row = await env.subjects_data.prepare(
+      "SELECT COALESCE(MAX(job_id), 0) + 1 AS id FROM generation_jobs"
+    ).first();
+    const jobId = Number(row?.id) || 1;
+    const now = new Date().toISOString();
+    try {
+      await env.subjects_data.prepare(
+        "INSERT INTO generation_jobs (job_id, lesson_id, kind, status, payload, created_at, updated_at) VALUES (?, ?, 'course', 'planned', ?, ?, ?)"
+      ).bind(jobId, Number(lessonId), payload, now, now).run();
+      return jobId;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const idConflict = /unique constraint failed/i.test(message) &&
+        (message.includes("generation_jobs.job_id") || message.includes('generation_jobs."job_id"'));
+      if (!idConflict || attempt === 4) throw error;
+    }
+  }
+  throw new Error("Could not allocate a unique generation job id");
+}
+
 function sliceForSection(source, index, total) {
   if (!source) return "";
   const size = Math.ceil(source.length / Math.max(total, 1));
@@ -424,6 +454,7 @@ Rules:
 - 6 to 14 sections, ordered pedagogically (foundations → core → applications → synthesis).
 - Each section must cover a distinct part of the source; together they must cover EVERYTHING present in it.
 - LIMIT TO THE SOURCE: invent NO section, example, anecdote or concept that is not in the source material. Every section must map to content ACTUALLY present in the source — never plan a section for a topic the source does not cover. Structure and titles are yours; the content is not.
+- If a title, goal or key point contains mathematics, use the same LaTeX notation and escape each backslash so the JSON remains valid.
 - Respond with the JSON object only.`;
 
   const raw = await ai(env, `${prompt}\n\n=== SOURCE ===\n${source}`, 3000);
@@ -454,13 +485,7 @@ Rules:
     jobId = existing.job_id;
     await saveJob(env, jobId, { status: "planned", payload });
   } else {
-    const idRow = await env.subjects_data.prepare(
-      "SELECT COALESCE(MAX(job_id), 0) + 1 AS id FROM generation_jobs"
-    ).first();
-    jobId = Number(idRow?.id) || 1;
-    await env.subjects_data.prepare(
-      "INSERT INTO generation_jobs (job_id, lesson_id, kind, status, payload, created_at, updated_at) VALUES (?, ?, 'course', 'planned', ?, ?, ?)"
-    ).bind(jobId, Number(body.lesson_id), payload, new Date().toISOString(), new Date().toISOString()).run();
+    jobId = await insertGenerationJob(env, body.lesson_id, payload);
   }
 
   // Persist the user-flagged key concepts on the chapter (merged, deduped) so
@@ -532,7 +557,8 @@ ABSOLUTE RULES — STRICT FIDELITY TO THE SOURCE:
 FORMAT CONTRACT (the frontend renders exactly this — follow it strictly):
 - Headings ## / ###, paragraphs, **bold**, *italic*, \`inline code\`, - bullet lists (nest with 2-space indentation), 1. ordered lists, > blockquotes for remarks, --- alone on a line for a thematic break, - [ ] / - [x] for checklists.
 - Pipe tables (| col | col | header + |---|---| separator) for comparisons, data tables, formula summaries — never fake tables with spaces.
-- Math: ALWAYS LaTeX — inline \\(...\\) and display \\[...\\] on its own line for EVERY formula or calculation. Never write formulas as plain text (no "E=mc2", no ASCII art). Show calculation steps as numbered lists and put the final result in a :::formule encadré.
+${COURSE_MATH_FORMAT}
+- Show calculation steps as numbered lists and put the final result in a :::formule encadré.
 - Encadrés: wrap key content in :::type blocks on their own lines:
   :::note ... ::: (key fact to retain) · :::important / :::attention (crucial warning) · :::piege (common mistake) · :::exemple (worked example) · :::methode (step-by-step method) · :::formule (key formula) · :::synthetise (section synthesis)
   Use encadrés only where the source supports them — never :::question, never exercises, never corrigés: this is a course, not an assessment.
@@ -1457,7 +1483,9 @@ async function generateExerciseQuestions(env, chapter, count, difficulty, focus 
   // Cadre pédagogique de la méthode demandée (sessions « guided ») : les
   // questions générées servent l'approche choisie (vrai/faux, texte à trous,
   // rappel, socratique…) au lieu d'un chat libre.
-  const methodSpec = method ? LEARN_METHODS[method] : "";
+  const methodSpec = method && Object.prototype.hasOwnProperty.call(LEARN_METHODS, method)
+    ? LEARN_METHODS[method]
+    : "";
   const methodBlock = methodSpec && !String(methodSpec).startsWith("GENERATOR|")
     ? `\n=== CADRE PÉDAGOGIQUE (méthode « ${method} » — chaque question doit servir cette approche) ===\n${methodSpec}\n- Adapte le "format" de chaque question à cette approche (ex. vrai/faux → TrueFalse, texte à trous → FillBlanks, rappel → questions courtes, rédaction → LongText).`
     : "";
@@ -1490,6 +1518,52 @@ ${source}${focusBlock}`;
     if (retry && moreVaried(retry, questions, (q) => q?.format)) questions = retry;
   }
   return questions;
+}
+
+// Pick a sensible first difficulty for guided practice when the learner has
+// not chosen one. Explicit exercise setup always wins; otherwise use the
+// latest scored practice sessions and chapter mastery, with sparse evidence
+// falling back to the neutral middle level.
+export async function recommendedLearningDifficulty(env, chapter, requested) {
+  if (requested !== undefined && requested !== null && String(requested).trim() !== "") {
+    const explicit = Number(requested);
+    if (Number.isFinite(explicit)) return Math.max(1, Math.min(5, Math.round(explicit)));
+  }
+
+  let masteryScore = Number.NaN;
+  try {
+    const mastery = typeof chapter?.mastery === "string"
+      ? JSON.parse(chapter.mastery || "{}")
+      : (chapter?.mastery || {});
+    const raw = mastery?.avg;
+    const value = raw === undefined || raw === null || raw === "" ? Number.NaN : Number(raw);
+    if (Number.isFinite(value)) masteryScore = Math.max(0, Math.min(100, value));
+  } catch { /* malformed mastery data must not block a session */ }
+
+  let recentScores = [];
+  try {
+    const { results } = await learningDB(env).prepare(
+      `SELECT score FROM learning_sessions
+       WHERE chapter_id = ? AND status = 'saved' AND score IS NOT NULL
+         AND activity_type IN ('exercise', 'guided', 'test')
+       ORDER BY saved_at DESC LIMIT 3`
+    ).bind(Number(chapter?.lesson_id)).all();
+    recentScores = (results || []).map((row) => Number(row.score))
+      .filter((score) => Number.isFinite(score) && score >= 0 && score <= 100);
+  } catch { /* new or temporarily unavailable learning storage */ }
+
+  let score = masteryScore;
+  if (recentScores.length >= 2) {
+    const weights = [0.6, 0.28, 0.12].slice(0, recentScores.length);
+    const totalWeight = weights.reduce((sum, weight) => sum + weight, 0);
+    const recent = recentScores.reduce((sum, value, index) => sum + value * weights[index], 0) / totalWeight;
+    score = Number.isFinite(masteryScore) ? recent * 0.75 + masteryScore * 0.25 : recent;
+  }
+  if (!Number.isFinite(score)) return 3;
+  if (recentScores.length >= 3 && score >= 92) return 5;
+  if (score >= (recentScores.length >= 2 ? 80 : 85)) return 4;
+  if (score < 42) return 2;
+  return 3;
 }
 
 async function startLearningSession(env, body) {
@@ -1537,7 +1611,10 @@ async function startLearningSession(env, body) {
   }
 
   let questions = [];
-  let difficulty = Math.max(1, Math.min(5, Math.round(Number(body?.difficulty) || 3)));
+  const explicitDifficulty = body?.difficulty !== undefined && body?.difficulty !== null && String(body.difficulty).trim() !== "" && Number.isFinite(Number(body.difficulty));
+  const difficulty = ["exercise", "guided"].includes(activityType)
+    ? await recommendedLearningDifficulty(env, chapter, body?.difficulty)
+    : 3;
   let exerciseCount = 0;
   if (activityType === "exercise") {
     exerciseCount = Math.max(4, Math.min(12, Math.round(Number(body?.count) || 6)));
@@ -1617,7 +1694,12 @@ async function startLearningSession(env, body) {
         ...(instantOnly ? { instant_correction: true } : {}),
       },
     } : {}),
-    ...(activityType === "guided" && instantOnly ? { options: { instant_correction: true } } : {}),
+    ...(activityType === "guided" ? {
+      options: {
+        ...(instantOnly ? { instant_correction: true } : {}),
+        ...(!explicitDifficulty ? { adaptive_difficulty: true } : {}),
+      },
+    } : {}),
   };
   const progress = {
     queue: questions.map((q) => q.id),
@@ -2969,7 +3051,9 @@ async function learn(env, body) {
   const ch = await getChapter(env, body?.lesson_id);
   if (!ch) throw new Error("Chapter not found");
   const method = String(body?.method || "");
-  const spec = LEARN_METHODS[method];
+  const spec = Object.prototype.hasOwnProperty.call(LEARN_METHODS, method)
+    ? LEARN_METHODS[method]
+    : undefined;
   const isGenerator = LEARN_GENERATORS.has(method);
   if (!spec && !isGenerator) throw new Error(`Unknown learn method: ${method}`);
 
@@ -3275,7 +3359,7 @@ STRICT RULES:
 - For FLASHCARDS: set "update" to true ONLY if the change makes existing flashcards wrong/misleading or leaves important new facts uncovered; otherwise false. Always give a one-line reason.
 - If teacher_notes are provided below, respect the teacher's expectations (format, emphasis, level).
 - If the request is ambiguous, make the smallest reasonable change that fixes the reported problem.
-- Preserve the established format contract: markdown headings/lists/pipe tables, :::type encadrés, and LaTeX \\(...\\) / \\[...\\] for every formula — never downgrade math to plain text.
+${COURSE_MATH_FORMAT}
 - Answer in the same language as the course content (French unless the course is in another language).
 
 Respond with STRICT JSON only, no markdown:
@@ -3429,8 +3513,8 @@ async function assistantDumpContext(env, scope, body) {
     const marks = await dumpRows(env.school_data,
       "SELECT mark_id, periode, matiere, titre, note, note_sur, coefficient, date, commentaire, source FROM ed_marks ORDER BY date DESC", [], 400, 120);
     if (marks) parts.push(`=== NOTES & DEVOIRS (ed_marks) ===\n${marks}`);
-    const hw = await dumpRows(env.school_data, "SELECT date,title,subject,done FROM homeworks ORDER BY rowid DESC", [], 400, 60);
-    if (hw) parts.push(`=== DEVOIRS (homeworks) ===\n${hw}`);
+    const hw = await dumpRows(env.school_data, "SELECT date,title,subject,done FROM ed_homeworks ORDER BY rowid DESC", [], 400, 60);
+    if (hw) parts.push(`=== DEVOIRS ÉCOLEDIRECTE ===\n${hw}`);
   } else if (scope === "timetable") {
     const tt = await dumpRows(env.school_data,
       "SELECT id, payload, created_at FROM ed_timetable WHERE id = 1", [], 14000, 1);
@@ -3458,8 +3542,8 @@ async function assistantDumpContext(env, scope, body) {
     const marks = await dumpRows(env.school_data,
       "SELECT mark_id, periode, matiere, titre, note, note_sur, coefficient, date FROM ed_marks ORDER BY date DESC", [], 260, 40);
     if (marks) parts.push(`=== NOTES (extraits) ===\n${marks}`);
-    const hw = await dumpRows(env.school_data, "SELECT date,title,subject,done FROM homeworks ORDER BY rowid DESC", [], 260, 30);
-    if (hw) parts.push(`=== DEVOIRS (extraits) ===\n${hw}`);
+    const hw = await dumpRows(env.school_data, "SELECT date,title,subject,done FROM ed_homeworks ORDER BY rowid DESC", [], 260, 30);
+    if (hw) parts.push(`=== DEVOIRS ÉCOLEDIRECTE (extraits) ===\n${hw}`);
   }
   if (scope !== "timetable") {
     const tt = await dumpRows(env.school_data,

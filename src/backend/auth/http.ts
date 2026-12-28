@@ -4,7 +4,7 @@ export const apiHeaders = {
   "Vary":"Origin",
   "Access-Control-Allow-Origin":SITE,
   "Access-Control-Allow-Methods":"GET, POST, DELETE, PUT, PATCH, OPTIONS",
-  "Access-Control-Allow-Headers":"Authorization, Content-Type, Filter, New_Token, New-Token, Accept, X-Request-Name",
+  "Access-Control-Allow-Headers":"Authorization, Content-Type, Filter, Accept, X-Request-Name",
   "Access-Control-Expose-Headers":"Content-Disposition",
   "Cache-Control":"private, no-store",
   "X-Content-Type-Options":"nosniff",
@@ -22,7 +22,7 @@ export function acceptTransport(request) {
 // when a client has no Content-Length. Preserve file bytes and boundaries.
 export async function readBody(request, path) {
   if (!request.body || ["GET","HEAD"].includes(request.method)) return {};
-  const large = /^\/api\/(files\/upload|ed\/(files\/upload|session\/full)|learning\/|settings\/import)/.test(path);
+  const large = /^\/api\/(files\/upload|learning\/|settings\/import)/.test(path);
   const limit = path.startsWith("/api/auth/") ? 16384 : large ? 64*1024*1024 : 4*1024*1024;
   if (Number(request.headers.get("Content-Length")) > limit) throw new RangeError();
   const type = request.headers.get("Content-Type") || "";
@@ -58,7 +58,13 @@ export function acceptsPublicRoute(path, method) {
   }
   if (path.startsWith("/api/files/")) return /^\/api\/files\/(?:(?:list|read|delete|content)\/.*|upload|folder|rename|grant)?$/.test(path);
   if (path.startsWith("/api/settings/credentials/")) {
-    return /^\/api\/settings\/credentials\/(?:(?:ed|mega|ai)-client-worker\/[A-Z_]+)?$/.test(path);
+    return /^\/api\/settings\/credentials\/(?:(?:mega|ai)-client-worker\/[A-Z_]+)?$/.test(path);
+  }
+  if (path.startsWith("/api/ed/")) {
+    const route = path.slice("/api/ed/".length).replace(/\/$/, "");
+    if (method === "GET") return ["grades", "averages", "new-grades", "homeworks", "timetable", "subjects", "marks"].includes(route);
+    if (method === "POST") return ["import", "homeworks/done", "marks"].includes(route);
+    return false;
   }
   if (path.startsWith("/api/settings/export") || path.startsWith("/api/settings/ai-models")) return method === "GET";
   return true;
@@ -67,8 +73,8 @@ export function acceptsPublicRoute(path, method) {
 // The Files extension never receives the web or native session credentials.
 // Its device grant only lists and opens documents and adds new items.
 export function acceptsFileGrant(path:string, method:string, type:string) {
-  if (method === "GET") return /^\/api\/(files\/(list\/.*|content\/.+)|ed\/files\/(workspaces|list\/(E|W:\d+)(\/[^/]*)?|download\/[^/]+))$/.test(path);
+  if (method === "GET") return /^\/api\/files\/(list\/.*|content\/.+)$/.test(path);
   if (method !== "POST") return false;
-  if (path === "/api/files/folder" || path === "/api/ed/files/mkdir") return true;
-  return (path === "/api/files/upload" || path === "/api/ed/files/upload") && /^multipart\/form-data;/i.test(type);
+  if (path === "/api/files/folder") return true;
+  return path === "/api/files/upload" && /^multipart\/form-data;/i.test(type);
 }

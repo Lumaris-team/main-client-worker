@@ -17,7 +17,7 @@ import { megaFilesProxy } from "./backend/mega_client.js";
 import { StorageFunction, registerFile, removeFileByPath, renameFileRow } from "./backend/storage/index.js";
 import { TasksFunction } from "./backend/database/tasks.js";
 import { EdMarksFunction } from "./backend/database/ed_marks.js";
-import { storeEdImport, storeEdTimetable, getEdSnapshot } from "./backend/database/ed_imports.js";
+import { getEdSnapshot } from "./backend/database/ed_snapshot.js";
 import { DevicesFunction } from "./backend/database/devices.js";
 import { SubjectsFunction } from "./backend/database/subjects.js";
 import { DumpFunction } from "./backend/database/dump.js";
@@ -145,99 +145,47 @@ async function handle(request, env, ctx) {
           if (!grant.ok || !resp?.grant) return failure(503,"unavailable");
         } else if (url.pathname === "/api/ed/marks" || url.pathname === "/api/ed/marks/") {
           resp = await EdMarksFunction(env, method, body);
-        } else if (url.pathname === "/api/ed/session/full" && method === "POST") {
-          // Browser-driven ED import: forward to ed-client-worker (session
-          // storage + formatted data) and retain only the last sanitized snapshot.
+        } else if (url.pathname === "/api/ed/import" && method === "POST") {
+          // Only filtered data feeds reach ED_CLIENT. Session credentials and
+          // the original login response never cross this boundary.
+          if (session.payload?.role !== "student") return failure(403, "student_account_required");
           if (!env.ED_CLIENT) throw new Error("ED_CLIENT service binding is not configured");
-          const edRes = await env.ED_CLIENT.fetch(new Request("https://ed.internal/session/full", {
+          const edRes = await env.ED_CLIENT.fetch(new Request("https://ed.internal/import", {
             method: "POST",
             headers: { "content-type": "application/json" },
             body: JSON.stringify(body ?? {}),
           }));
           const edData = await edRes.json().catch(() => ({}));
-          // Any ED-side failure (incl. login/session errors) still returns
-          // the last D1 snapshot in parallel — the UI keeps rendering
-          // stale-but-real data instead of a bare error.
-          if (edData?.error || edData?.ed_session_cold) {
+          // Any import failure still returns the last normalized D1 snapshot
+          // when one exists, so the UI can keep showing the last real data.
+          if (edData?.error) {
             try {
               const cached = await getEdSnapshot(env);
               if (cached) edData.cached = cached;
             } catch { /* snapshot is best-effort */ }
           }
-          if (edRes.ok && !edData?.error && !edData?.ed_session_cold) {
-            try { await storeEdImport(env, body); } catch (e) { logWarn("ed.snapshot.store_failed", { error: errMsg(e) }); }
-          }
-          const grid = edData?.data?.timetable;
-          if (edRes.ok && !edData?.sync?.timetable?.stored && grid?.semaineA && !grid._mirror && !grid.error) {
-            try { await storeEdTimetable(env, grid); } catch { /* best-effort */ }
-          }
           resp = edData;
         } else if (url.pathname.startsWith("/api/ed/")) {
           if (!env.ED_CLIENT) throw new Error("ED_CLIENT service binding is not configured");
           const sub = url.pathname.slice("/api/ed/".length);
+          if (sub.startsWith("files/")) return failure(410, "ed_files_are_client_only");
           const edHeaders = new Headers();
-          for (const h of ["filter", "new_token", "new-token", "content-type"]) {
+          for (const h of ["filter", "content-type"]) {
             const v = headers.get(h);
             if (v) edHeaders.set(h, v);
           }
           if (session.payload?.role === "parent") {
             edHeaders.set("filter", "true");
-            edHeaders.delete("new_token");
-            edHeaders.delete("new-token");
           }
-          // ED cloud file download returns raw bytes — stream it through
-          // instead of the JSON {resp} wrapper used by every other route.
-          if (sub.startsWith("files/download/")) {
-            const dlRes = await env.ED_CLIENT.fetch(new Request(`https://ed.internal/${sub}`, {
-              method,
-              headers: edHeaders,
-            }));
-            const dlHeaders = new Headers(corsHeaders);
-            for (const h of ["content-type", "content-disposition"]) {
-              const v = dlRes.headers.get(h);
-              if (v) dlHeaders.set(h, v);
-            }
-            if (dlRes.ok && !dlHeaders.has("Content-Disposition")) dlHeaders.set("Content-Disposition","attachment");
-            return new Response(dlRes.body, { status: dlRes.status, headers: dlHeaders });
-          }
-          // Multipart bodies (files/upload) must be forwarded as FormData —
-          // JSON.stringify(FormData) would silently drop the file. The
-          // client content-type carries a stale boundary, so it is dropped
-          // and fetch regenerates it.
-          const isForm = typeof FormData !== "undefined" && body instanceof FormData;
-          const fwdHeaders = new Headers(edHeaders);
-          if (isForm) fwdHeaders.delete("content-type");
           const edRes = await env.ED_CLIENT.fetch(new Request(`https://ed.internal/${sub}`, {
             method,
-            headers: fwdHeaders,
-            body: method === "GET" || method === "HEAD" ? undefined
-              : isForm ? body : JSON.stringify(body ?? {}),
+            headers: edHeaders,
           }));
           const edData = await edRes.json().catch(() => ({}));
-          if (sub.startsWith("files/")) {
-            if (edData?.ed_session_cold || edData?.qcm_required) return failure(409, "ed_reconnect");
-            if (!edRes.ok || edData?.error) return failure(502, "ed_unavailable");
-          }
-          // Session-cold responses carry a structured marker the client needs
-          // (native ED login flow) — pass them through instead of throwing,
-          // and attach the last-known D1 snapshot so the UI keeps rendering
-          // stale data while nudging the user to reconnect.
-          if (!edRes.ok && edData?.ed_session_cold) {
-            resp = edData;
-            try {
-              const cached = await getEdSnapshot(env);
-              if (cached) resp = { ...edData, cached: session.payload?.role === "parent"
-                ? { marks: cached.marks, snapshot_at: cached.snapshot_at } : cached };
-            } catch { /* snapshot is best-effort */ }
-          } else if (!edRes.ok) {
+          if (!edRes.ok) {
             throw new Error(edData?.error || `ED worker error (${edRes.status})`);
           } else {
             resp = edData;
-            // Keep the processed timetable warm in D1 so a later cold
-            // session can still render the planning from the snapshot.
-            if (sub === "timetable" && edData?.semaineA && !edData._mirror && !edData.error) {
-              try { await storeEdTimetable(env, edData); } catch { /* best-effort */ }
-            }
           }
         } else if (url.pathname.startsWith("/api/files/")) {
           // Files live in mega-client-worker via the MEGA_CLIENT binding;

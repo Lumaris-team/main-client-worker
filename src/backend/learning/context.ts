@@ -104,7 +104,7 @@ function filtersFor(instance, { lessonId, subjectId, chapterId }): any {
     else if (subjectId) f.subject = { $eq: String(subjectId) };
     return Object.keys(f).length ? f : null;
   }
-  // lumaris-school — marks/homeworks carry no numeric subject link; only a
+  // lumaris-school — marks/ed_homeworks carry no numeric subject link; only a
   // subject name could filter, which is not stable enough. Search globally.
   return subjectId ? null : null;
 }

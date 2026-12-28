@@ -198,22 +198,37 @@ function pickFields(row, columns): any {
   return out;
 }
 
-async function nextId(db, table, idCol) {
-  const row = await db.prepare(`SELECT COALESCE(MAX(${idCol}), 0) + 1 AS id FROM ${table}`).first();
-  return Number(row?.id) || 1;
+async function maxId(db, table, column, optional = false) {
+  try {
+    const row = await db.prepare(`SELECT COALESCE(MAX(${column}), 0) AS m FROM ${table}`).first();
+    return Number(row?.m) || 0;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (optional && /no such table:\s*`?trash_chapters`?/i.test(message)) return 0;
+    throw error;
+  }
+}
+
+async function nextSubjectId(db) {
+  // Deleted subjects can still own chapters in trash. Never recycle their ids
+  // while a chapter refers to them, or restoring that chapter would attach it
+  // to an unrelated newly created subject.
+  const ids = await Promise.all([
+    maxId(db, "subjects", "subject_id"),
+    maxId(db, "chapters", "subject_id"),
+    maxId(db, "trash_chapters", "subject_id", true),
+  ]);
+  return Math.max(...ids) + 1;
 }
 
 // lesson_id must stay unique across chapters AND trash_chapters — a trashed
 // id re-issued to a new chapter would collide on restore.
 async function nextChapterId(db) {
-  let max = 0;
-  for (const table of ["chapters", "trash_chapters"]) {
-    try {
-      const row = await db.prepare(`SELECT COALESCE(MAX(lesson_id), 0) AS m FROM ${table}`).first();
-      max = Math.max(max, Number(row?.m) || 0);
-    } catch { /* table may not exist yet */ }
-  }
-  return max + 1;
+  const ids = await Promise.all([
+    maxId(db, "chapters", "lesson_id"),
+    maxId(db, "trash_chapters", "lesson_id", true),
+  ]);
+  return Math.max(...ids) + 1;
 }
 
 // ---------- chapters trash ----------
@@ -292,9 +307,11 @@ async function moveChapterRow(db, fromTable, toTable, lessonId, extraFields = {}
   }
   const keys = Object.keys(fields);
   if (!keys.length) throw new Error("No writable fields to move");
-  await db.prepare(`INSERT INTO ${toTable} (${keys.join(", ")}) VALUES (${keys.map(() => "?").join(", ")})`)
-    .bind(...keys.map((k) => fields[k])).run();
-  await db.prepare(`DELETE FROM ${fromTable} WHERE lesson_id = ?`).bind(Number(lessonId)).run();
+  await db.batch([
+    db.prepare(`INSERT INTO ${toTable} (${keys.join(", ")}) VALUES (${keys.map(() => "?").join(", ")})`)
+      .bind(...keys.map((k) => fields[k])),
+    db.prepare(`DELETE FROM ${fromTable} WHERE lesson_id = ?`).bind(Number(lessonId)),
+  ]);
   return fields;
 }
 
@@ -307,6 +324,24 @@ async function insertRow(db, table, idCol, fields, defaults = {}) {
   await db.prepare(`INSERT INTO ${table} (${keys.join(", ")}) VALUES (${keys.map(() => "?").join(", ")})`)
     .bind(...keys.map((k) => clean[k])).run();
   return clean[idCol];
+}
+
+async function insertWithGeneratedId(db, table, idCol, fields, defaults, makeId) {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const id = await makeId();
+    try {
+      await insertRow(db, table, idCol, { ...fields, [idCol]: id }, defaults);
+      return id;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const idConflict = /unique constraint failed/i.test(message) &&
+        (message.includes(`${table}.${idCol}`) || message.includes(`${table}."${idCol}"`));
+      if (!idConflict || attempt === 4) throw error;
+      // Another request claimed MAX(id)+1 after our read. Re-read and retry;
+      // the D1 unique index keeps the losing request from overwriting data.
+    }
+  }
+  throw new Error(`Could not allocate a unique ${idCol} for ${table}`);
 }
 
 export async function SubjectsFunction(env, subpath, method, body) {
@@ -337,11 +372,13 @@ export async function SubjectsFunction(env, subpath, method, body) {
     }
 
     case "create-subject": {
-      const id = await nextId(db, "subjects", "subject_id");
       const fields = { ...(body?.fields || body || {}) };
       delete fields.subject_id;
       delete fields.graphs;
-      await insertRow(db, "subjects", "subject_id", { ...fields, subject_id: id }, SUBJECT_DEFAULTS);
+      const id = await insertWithGeneratedId(
+        db, "subjects", "subject_id", fields, SUBJECT_DEFAULTS,
+        () => nextSubjectId(db),
+      );
       const row = await db.prepare(`SELECT ${await publicColumns()} FROM subjects WHERE subject_id = ?`).bind(id).first();
       return { created: true, subject: row };
     }
@@ -365,15 +402,13 @@ export async function SubjectsFunction(env, subpath, method, body) {
       const { results: subjectChapters } = await db.prepare("SELECT lesson_id FROM chapters WHERE subject_id = ?")
         .bind(Number(body?.subject_id)).all();
       for (const c of subjectChapters || []) {
-        await moveChapterRow(db, "chapters", "trash_chapters", c.lesson_id, { trashed_at: new Date().toISOString() })
-          .catch(() => {});
+        await moveChapterRow(db, "chapters", "trash_chapters", c.lesson_id, { trashed_at: new Date().toISOString() });
       }
       await db.prepare("DELETE FROM subjects WHERE subject_id = ?").bind(Number(body?.subject_id)).run();
       return { deleted: true, subject_id: Number(body?.subject_id), chapters_trashed: (subjectChapters || []).length };
     }
 
     case "create-chapter": {
-      const id = await nextChapterId(db);
       const fields = { ...(body?.fields || body || {}) };
       delete fields.lesson_id;
       if (fields.subject_id === undefined || fields.subject_id === null || fields.subject_id === "") {
@@ -385,7 +420,10 @@ export async function SubjectsFunction(env, subpath, method, body) {
         fields.body = serializeCourseDays(fields.body, sessionDate);
         if (fields.body && !fields.session_date) fields.session_date = sessionDate;
       }
-      await insertRow(db, "chapters", "lesson_id", { ...fields, lesson_id: id }, CHAPTER_DEFAULTS);
+      const id = await insertWithGeneratedId(
+        db, "chapters", "lesson_id", fields, CHAPTER_DEFAULTS,
+        () => nextChapterId(db),
+      );
       const row = await db.prepare("SELECT * FROM chapters WHERE lesson_id = ?").bind(id).first();
       return { created: true, chapter: row };
     }

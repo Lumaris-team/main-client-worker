@@ -45,11 +45,29 @@ export async function aiProxy(env, subPath, method, body, headers, search = "") 
 // Always routed through the "workspace" AI gateway.
 // conversationId/conversationName turn the call into a stored conversation
 // (chapter Q&A); omit them for stateless generation (tests, flashcards…).
-export async function aiRun(env, {
-  model, prompt, maxTokens, gateway = "workspace",
-  conversationId, conversationName, titleGenerationModel,
-  context, userId, webSearch, webSearchQuery, image, plan, chatPreferences,
-}) {
+type AiRunOptions = {
+  model: string;
+  prompt: string;
+  maxTokens: number;
+  gateway?: string;
+  conversationId?: string | null;
+  conversationName?: string | null;
+  titleGenerationModel?: string | null;
+  context?: string;
+  userId?: string;
+  webSearch?: boolean;
+  webSearchQuery?: string;
+  image?: unknown;
+  plan?: unknown;
+  chatPreferences?: unknown;
+};
+
+export async function aiRun(env: any, options: AiRunOptions) {
+  const {
+    model, prompt, maxTokens, gateway = "workspace",
+    conversationId, conversationName, titleGenerationModel,
+    context, userId, webSearch, webSearchQuery, image, plan, chatPreferences,
+  } = options;
   const data = await aiFetch(env, "run", {
     method: "POST",
     body: { model, prompt, maxTokens, gateway, conversationId, conversationName, titleGenerationModel, context, userId, webSearch, webSearchQuery, image, plan, chatPreferences },

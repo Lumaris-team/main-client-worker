@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import './resolve.mjs';
-const {acceptTransport,acceptsPublicRoute,readBody} = await import('../src/backend/auth/http.ts');
+const {acceptTransport,acceptsFileGrant,acceptsPublicRoute,readBody} = await import('../src/backend/auth/http.ts');
 const {portableTable,schoolData} = await import('../src/backend/database/privacy.ts');
 const {ExportFunction,ImportFunction} = await import('../src/backend/database/transfer.ts');
 const {privacySettings} = await import('../src/backend/settings/privacy.ts');
@@ -18,6 +18,12 @@ test('only account public APIs are forwarded, with explicit browser origins',()=
   assert.equal(acceptsPublicRoute("/api/files/state/test","GET"),false);
   assert.equal(acceptsPublicRoute("/api/settings/credentials/store/MAIN_PASSWORD","PUT"),false);
   assert.equal(acceptsPublicRoute("/api/settings/credentials/ai-client-worker/OPENAI_API_TOKEN","PUT"),true);
+  assert.equal(acceptsPublicRoute("/api/settings/credentials/ed-client-worker/ED_USERNAME","PUT"),false);
+  assert.equal(acceptsPublicRoute("/api/ed/import","POST"),true);
+  assert.equal(acceptsPublicRoute("/api/ed/timetable","GET"),true);
+  assert.equal(acceptsPublicRoute("/api/ed/session/full","POST"),false);
+  assert.equal(acceptsPublicRoute("/api/ed/files/list/E","GET"),false);
+  assert.equal(acceptsFileGrant("/api/ed/files/list/E","GET",""),false);
 });
 test('body limits also cover streamed requests and preserve multipart fields',async()=>{
   const req = body=>new Request('https://account.test/',{method:"POST",body});
@@ -38,7 +44,10 @@ test('export, import and mirror skip service state and the privacy choice',async
   assert.deepEqual(result.databases.learning,{learning_sessions:[{id:1}]});
   const imported=await ImportFunction({learning:db},'POST',{databases:{learning:{ed_session:[{id:1}]}}});
   assert.equal(imported.rows,0);
-  assert.deepEqual(JSON.parse(JSON.stringify(schoolData({data:[{token:"hidden",gtk:"hidden",cookies:["hidden"],note:10}]}))),{data:[{note:10}]});
+  assert.deepEqual(JSON.parse(JSON.stringify(schoolData({data:[{
+    token:"hidden",gtk:"hidden",cookies:["hidden"],username:"hidden",idCompte:12,
+    nomProf:"hidden",note:10,date:"2026-12-01",matiere:{nom:"Mathématiques"}
+  }]}))),{data:[{note:10,date:"2026-12-01",matiere:{nom:"Mathématiques"}}]});
 });
 test('automatic homework analysis requires a positive preference',async()=>{
   let homework_ai=0;

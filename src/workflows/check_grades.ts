@@ -11,16 +11,11 @@ export class CheckGradesWorkflow extends WorkflowEntrypoint {
       const newGrades = await step.do("fetch-new-grades", async () => {
         if (!env.ED_CLIENT) throw new Error("ED_CLIENT service binding is not configured");
         const res = await env.ED_CLIENT.fetch(new Request("https://ed.internal/new-grades", {
-          headers: { "filter": "true", "new_token": "false" }
+          headers: { "filter": "true" }
         }));
         if (!res.ok) throw new Error(`ed-client-worker error (${res.status})`);
         return await res.json();
       });
-
-      // ÉcoleDirecte demands the 2FA questionnaire — only the client can answer it.
-      if (newGrades?.qcm_required) {
-        return { success: true, skipped: "qcm_required" };
-      }
 
       // Vérifier s'il y a des nouvelles notes et envoyer des notifications
       if (newGrades && typeof newGrades === "object" && Object.keys(newGrades).length > 0) {
