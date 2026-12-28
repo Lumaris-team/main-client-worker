@@ -203,6 +203,7 @@ function isFrenchHoliday(y: number, m: number, d: number) {
 function skipExcluded(rec, ds) {
   const skip = rec?.skip;
   if (!skip || typeof skip !== "object") return false;
+  if (Array.isArray(skip.ed_break_dates) && skip.ed_break_dates.map(String).includes(ds)) return true;
   const wd = new Date(`${ds}T00:00:00Z`).getUTCDay();
   if (skip.weekend && (wd === 0 || wd === 6)) return true;
   if (skip.holidays) {
@@ -269,11 +270,93 @@ export function nextPendingDate(row, doneSet: Set<string>, from: string): string
   return null;
 }
 
-async function refreshRepeatState(db, table, taskId) {
+function parseJSON(value, fallback = {}) {
+  try { const parsed = typeof value === "string" ? JSON.parse(value) : value; return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : fallback; }
+  catch { return fallback; }
+}
+
+// ED break dates are projected into task responses from the account setting
+// and timetable mirror. They are response-only state and must never leak back
+// into a saved task when a client edits its additional_data.
+export function stripEDBreakDates(value) {
+  const wasString = typeof value === "string";
+  let additional;
+  try { additional = wasString ? JSON.parse(value) : value; } catch { return value; }
+  if (!additional || typeof additional !== "object" || Array.isArray(additional)) return value;
+  const recurrence = additional.recurrence;
+  if (!recurrence || typeof recurrence !== "object" || Array.isArray(recurrence)) return value;
+  const skip = recurrence.skip;
+  if (!skip || typeof skip !== "object" || Array.isArray(skip) || !Object.hasOwn(skip, "ed_break_dates")) return value;
+  const cleanSkip = { ...skip };
+  delete cleanSkip.ed_break_dates;
+  const cleanRecurrence = { ...recurrence };
+  if (Object.keys(cleanSkip).length) cleanRecurrence.skip = cleanSkip;
+  else delete cleanRecurrence.skip;
+  const clean = { ...additional, recurrence: cleanRecurrence };
+  return wasString ? JSON.stringify(clean) : clean;
+}
+
+async function recurrenceBreakContext(env, session) {
+  const context = { enabled: false, taskIds: new Set<string>(), folderPaths: new Set<string>(), excludedIds: new Set<string>(), breakDates: [] as string[] };
+  const userId = session?.sub ?? session?.email;
+  if (!userId || !env.settings || !env.school_data) return context;
+  try {
+    const pref = await env.settings.prepare(
+      "SELECT value FROM workspace_prefs WHERE user_id = ? AND setting = 'ed.breaks.recurrence' AND active != '0'"
+    ).bind(userId).first();
+    const value = parseJSON(pref?.value);
+    context.enabled = value.enabled === true;
+    context.taskIds = new Set((Array.isArray(value.taskIds) ? value.taskIds : []).map(String).filter((id) => /^[1-9]\d{0,14}$/.test(id)));
+    context.folderPaths = new Set((Array.isArray(value.folderPaths) ? value.folderPaths : []).map((path) => String(path).trim()).filter((path) => path.startsWith("/") && !path.includes("..")));
+    context.excludedIds = new Set((Array.isArray(value.excludedTaskIds) ? value.excludedTaskIds : []).map(String).filter((id) => /^[1-9]\d{0,14}$/.test(id)));
+    if (!context.enabled || (!context.taskIds.size && !context.folderPaths.size)) return context;
+    const snapshot = await env.school_data.prepare("SELECT payload FROM ed_timetable WHERE id = 1").first();
+    const data = parseJSON(snapshot?.payload);
+    const dates = new Set<string>();
+    const today = clientToday({});
+    const horizon = new Date(`${today}T00:00:00Z`);
+    horizon.setUTCDate(horizon.getUTCDate() + 120);
+    const maxDay = ymdUTC(horizon);
+    for (const range of Array.isArray(data.schoolBreaks) ? data.schoolBreaks.slice(0, 100) : []) {
+      const start = String(range?.start || "").slice(0, 10);
+      const end = String(range?.end || start).slice(0, 10);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(start) || !/^\d{4}-\d{2}-\d{2}$/.test(end) || end < today || start > maxDay || end < start) continue;
+      const cursor = new Date(`${start < today ? today : start}T00:00:00Z`);
+      const limit = end > maxDay ? maxDay : end;
+      for (let count = 0; count < 121 && ymdUTC(cursor) <= limit; count++, cursor.setUTCDate(cursor.getUTCDate() + 1)) dates.add(ymdUTC(cursor));
+    }
+    context.breakDates = [...dates].sort();
+  } catch { /* missing optional schema or stale timetable keeps recurrence unchanged */ }
+  return context;
+}
+
+export function withEDBreakExclusions(row, table, context) {
+  if (table !== "repeat_tasks") return row;
+  const cleanAdditionalData = stripEDBreakDates(row?.additional_data);
+  const cleanRow = cleanAdditionalData === row?.additional_data
+    ? row
+    : { ...row, additional_data: cleanAdditionalData };
+  if (!context?.enabled || !context.breakDates?.length) return cleanRow;
+  const id = String(row?.task_id ?? "");
+  if (!id || context.excludedIds.has(id)) return cleanRow;
+  const path = String(row?.path || "/");
+  const inSelectedFolder = [...context.folderPaths].some((folder) => path === folder || path.startsWith(folder.replace(/\/$/, "") + "/"));
+  if (!context.taskIds.has(id) && !inSelectedFolder) return cleanRow;
+  const ad = parseJSON(cleanRow?.additional_data);
+  const recurrence = parseJSON(ad.recurrence);
+  const skip = parseJSON(recurrence.skip);
+  const dates = new Set(Array.isArray(skip.ed_break_dates) ? skip.ed_break_dates.map(String) : []);
+  for (const date of context.breakDates) dates.add(date);
+  recurrence.skip = { ...skip, ed_break_dates: [...dates].sort() };
+  ad.recurrence = recurrence;
+  return { ...cleanRow, additional_data: JSON.stringify(ad) };
+}
+
+async function refreshRepeatState(db, table, taskId, context) {
   const row = await getRow(db, table, taskId);
   if (!row) return null;
   const done = parseDoneDates(row.done_dates);
-  const next = nextPendingDate(row, done, ymdUTC(new Date()));
+  const next = nextPendingDate(withEDBreakExclusions(row, table, context), done, ymdUTC(new Date()));
   await db.prepare(`UPDATE ${table} SET next_date = ? WHERE task_id = ?`).bind(next, Number(taskId)).run();
   return next;
 }
@@ -334,6 +417,9 @@ export async function TasksFunction(env, subpath, method, body, session) {
   if (!db) throw new Error("timetable D1 binding is not configured");
   const action = String(subpath || "").replace(/^\/+|\/+$/g, "") || "list";
   await ensureTaskColumns(db);
+  const recurrenceContext = ["list", "create", "update", "toggle", "restore"].includes(action)
+    ? await recurrenceBreakContext(env, session)
+    : null;
 
   switch (action) {
     case "list": {
@@ -366,11 +452,14 @@ export async function TasksFunction(env, subpath, method, body, session) {
         sql += hasDone ? " ORDER BY is_done ASC, task_id DESC" : " ORDER BY task_id DESC";
         const { results } = await db.prepare(sql).bind(...binds).all();
         const rows = results || [];
+        const projectedRows = table === "repeat_tasks"
+          ? rows.map((row) => withEDBreakExclusions(row, table, recurrenceContext))
+          : rows;
         if (REPEAT_LIKE.test(table)) {
           const today = clientToday(body);
-          for (const row of rows) row.next_date = nextPendingDate(row, parseDoneDates(row.done_dates), today);
+          for (const row of projectedRows) row.next_date = nextPendingDate(row, parseDoneDates(row.done_dates), today);
         }
-        result[table] = rows;
+        result[table] = projectedRows;
       }
       return { tables: result };
     }
@@ -384,33 +473,38 @@ export async function TasksFunction(env, subpath, method, body, session) {
       const fields = { ...(body?.fields || body || {}) };
       delete fields.table;
       fields.task_id = id;
+      if (Object.hasOwn(fields, "additional_data")) fields.additional_data = stripEDBreakDates(fields.additional_data);
       const cols = await tableColumns(db, table);
       for (const [k, v] of Object.entries(CREATE_DEFAULTS)) {
         if (cols.has(k) && fields[k] === undefined) fields[k] = v;
       }
       if (REPEAT_LIKE.test(table)) {
         fields.done_dates = "[]";
-        fields.next_date = nextPendingDate(fields, new Set(), clientToday(body));
+        fields.next_date = nextPendingDate(withEDBreakExclusions(fields, table, recurrenceContext), new Set(), clientToday(body));
       }
       await insertRow(db, table, fields);
       const row = await getRow(db, table, id);
-      return { created: true, table, task: row };
+      return { created: true, table, task: withEDBreakExclusions(row, table, recurrenceContext) };
     }
 
     case "update": {
       const table = resolveTable(body?.table || "tasks");
       const cols = await tableColumns(db, table);
-      const clean = pickFields(body?.fields || {}, cols);
+      const submittedFields = { ...(body?.fields || {}) };
+      if (Object.hasOwn(submittedFields, "additional_data")) {
+        submittedFields.additional_data = stripEDBreakDates(submittedFields.additional_data);
+      }
+      const clean = pickFields(submittedFields, cols);
       delete clean.task_id;
       const keys = Object.keys(clean);
       if (!keys.length) throw new Error("No writable fields provided");
       const sql = `UPDATE ${table} SET ${keys.map((k) => `${k} = ?`).join(", ")} WHERE task_id = ?`;
       await db.prepare(sql).bind(...keys.map((k) => clean[k]), Number(body?.task_id)).run();
       if (REPEAT_LIKE.test(table) && (clean.frequency !== undefined || clean.additional_data !== undefined || clean.remind_date !== undefined)) {
-        await refreshRepeatState(db, table, body?.task_id);
+        await refreshRepeatState(db, table, body?.task_id, recurrenceContext);
       }
       const row = await getRow(db, table, body?.task_id);
-      return { updated: true, table, task: row };
+      return { updated: true, table, task: withEDBreakExclusions(row, table, recurrenceContext) };
     }
 
     case "toggle": {
@@ -421,6 +515,7 @@ export async function TasksFunction(env, subpath, method, body, session) {
       // single is_done flag. Only the nearest not-done occurrence can be
       // checked — occurrences must be validated in order, even ahead of time.
       if (REPEAT_LIKE.test(table)) {
+        const recurrenceRow = withEDBreakExclusions(row, table, recurrenceContext);
         const done = parseDoneDates(row.done_dates);
         const today = clientToday(body);
         let target = typeof body?.date === "string" && /^\d{4}-\d{2}-\d{2}/.test(body.date)
@@ -428,7 +523,7 @@ export async function TasksFunction(env, subpath, method, body, session) {
         // A missed day must not prevent checking today's occurrence.
         // Accept yesterday only when explicitly selected by a legacy client.
         const yesterday = ymdUTC(new Date(Date.parse(today) - 86400000));
-        const pending = nextPendingDate(row, done, target === yesterday ? yesterday : today);
+        const pending = nextPendingDate(recurrenceRow, done, target === yesterday ? yesterday : today);
         if (!target) {
           if (!pending) throw new Error("Aucune occurrence à venir");
           target = pending;
@@ -443,7 +538,7 @@ export async function TasksFunction(env, subpath, method, body, session) {
           done.add(target);
         }
         const sorted = [...done].sort();
-        const next = nextPendingDate(row, done, today);
+        const next = nextPendingDate(recurrenceRow, done, today);
         await db.prepare(`UPDATE ${table} SET done_dates = ?, next_date = ? WHERE task_id = ?`)
           .bind(JSON.stringify(sorted), next, Number(body.task_id)).run();
         await syncEdHomework(env, row, done.has(target));
@@ -486,9 +581,12 @@ export async function TasksFunction(env, subpath, method, body, session) {
       const target = hasFreq
         ? (table === "trash_events" ? "repeat_events" : "repeat_tasks")
         : RESTORE_TARGET[table];
-      const moved = await moveRow(db, table, target, body?.task_id);
-      if (REPEAT_LIKE.test(target)) await refreshRepeatState(db, target, body?.task_id);
-      return { restored: true, from: table, to: target, task: moved };
+      const restoreFields = source?.additional_data == null
+        ? {}
+        : { additional_data: stripEDBreakDates(source.additional_data) };
+      const moved = await moveRow(db, table, target, body?.task_id, restoreFields);
+      if (REPEAT_LIKE.test(target)) await refreshRepeatState(db, target, body?.task_id, recurrenceContext);
+      return { restored: true, from: table, to: target, task: withEDBreakExclusions(moved, target, recurrenceContext) };
     }
 
     case "purge": {

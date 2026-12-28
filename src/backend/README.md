@@ -351,6 +351,16 @@ grades, homework and timetable feeds in per-account D1 mirrors.
 - GET /api/ed/marks and its write methods manage Lumaris-only manual marks.
 - /api/ed/files/* is retired; file contents and operations run on the device.
 
+The account setting `ed.requests.policy` pauses device-to-ÉcoleDirecte requests
+for a selected time or until manual reactivation. It is stored in
+`settings.workspace_prefs`; the worker does not make live ÉcoleDirecte calls.
+Task setting `ed.breaks.recurrence` selects recurring tasks and folders to skip
+on dated school breaks extracted from the sanitized `school_data.ed_timetable`
+mirror. Per-task exclusions override folder selections. Projected break dates
+are returned to clients but are stripped before task writes, so this behavior
+does not alter the task recurrence stored in D1. These features reuse existing
+tables and bindings and need no schema migration.
+
 ### Database Endpoints
 
 #### GET `/api/pomodoro/sessions`
