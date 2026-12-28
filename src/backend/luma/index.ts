@@ -85,7 +85,7 @@ async function readRows(env: any, action: any, selected: any[]) {
   const selectedTable = selected.find(item => item.database === database && item.table === table);
   const db = meta && env[database];
   if (!meta || !selectedTable || !db?.prepare) throw new Error("table_not_selected");
-  const columnSet = new Set(allowedColumns(database, table).map(column => column.name));
+  const columnSet = new Set<string>(allowedColumns(database, table).map(column => column.name));
   const requested = Array.isArray(action.columns) ? action.columns.filter((name: unknown) => typeof name === "string" && columnSet.has(name)).slice(0, 8) : [];
   const columns = requested.length ? requested : [...columnSet].slice(0, 8);
   if (!columns.length) throw new Error("no_readable_columns");
