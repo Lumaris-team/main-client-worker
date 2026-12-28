@@ -261,6 +261,26 @@ async function handle(request, env, ctx) {
           await syncFilesTable(env, sub, method, body, resp);
         } else if (url.pathname.startsWith("/api/storage/")) {
           resp = await StorageFunction(env, url.pathname.slice("/api/storage/".length), method, body);
+        } else if (url.pathname === "/api/ai/translate" && method === "POST") {
+          if (session.payload?.role !== "student") return failure(403,"forbidden");
+          const text = typeof body?.text === "string" ? body.text : "";
+          if (!text.trim() || text.length > 30000) return failure(400,"invalid_translation_text");
+          const source = String(body?.source || ""), target = String(body?.target || "");
+          if (!/^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,3}$/.test(source) ||
+              !/^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,3}$/.test(target) || source.toLowerCase() === target.toLowerCase())
+            return failure(400,"invalid_translation_languages");
+          const userId = session.payload?.sub ?? session.payload?.email ?? "anonymous";
+          if (!userId || !env.settings) return failure(503,"translation_settings_unavailable");
+          const saved = await env.settings.prepare(
+            "SELECT value FROM workspace_prefs WHERE user_id = ? AND setting = 'translation.config' AND active != '0'"
+          ).bind(userId).first();
+          let config;
+          try { config = JSON.parse(saved?.value || "{}"); } catch { config = {}; }
+          if (config.provider !== "gemini" || !/^[A-Za-z0-9._-]{1,120}$/.test(String(config.model || "")))
+            return failure(409,"gemini_translation_not_configured");
+          resp = await aiProxy(env,"translate","POST",{
+            text, source, target, model:config.model, preserveTechnical:body.preserveTechnical !== false
+          },headers);
         } else if (url.pathname.startsWith("/api/ai/")) {
           // AI lives in ai-client-worker via the AI_CLIENT service binding.
           // userId permet au worker IA de charger les préférences par

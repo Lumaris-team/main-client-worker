@@ -2622,9 +2622,42 @@ ${source || "(no course content yet)"}
 
 Student question: ${question}
 
-Answer in the same language as the question, concisely but completely (markdown allowed). If the course doesn't cover it, say so honestly.`;
+Answer in the same language as the question, completely and at the requested level of detail. If the course doesn't cover it, say so honestly. Use the Lumaris rich-text response format.`;
 
-  const answer = await fastAI(env, prompt, 2000, chapterConversation(ch));
+  const modelChoice = String(body?.model || "").trim();
+  let model = FAST_MODEL;
+  let plan;
+  if (modelChoice) {
+    if (modelChoice.length > 200) throw new Error("Modèle invalide.");
+    const external = modelChoice.match(/^(openai|openrouter|anthropic|groq|gemini):(.+)$/);
+    if (external) {
+      model = external[2];
+      plan = { providers: [{ provider: external[1], model: external[2], halt_on_error: true }] };
+    } else if (modelChoice.startsWith("@cf/")) {
+      model = modelChoice;
+      plan = { providers: [{ provider: "workers", model: modelChoice, halt_on_error: true }] };
+    } else {
+      throw new Error("Modèle invalide.");
+    }
+  }
+
+  const requestPrompt = await withWorkspaceContext(env, prompt);
+  const requestOptions = {
+    model,
+    prompt: requestPrompt,
+    maxTokens: 2000,
+    ...chapterConversation(ch),
+    ...aiPlanOptions(),
+    ...(plan ? { plan } : {}),
+    chatPreferences: body?.preferences || null,
+  };
+  let result = await aiRun(env, requestOptions);
+  if (!result?.ok && !plan) {
+    result = await aiRun(env, { ...requestOptions, model: FALLBACK_MODEL });
+  }
+  if (!result?.ok) throw new Error(result?.error || "AI request failed");
+  noteProvider(result);
+  const answer = result.response || "";
   return { answer: answer.trim() || "No answer." };
 }
 

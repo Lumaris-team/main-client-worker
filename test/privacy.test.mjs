@@ -13,6 +13,8 @@ test('only account public APIs are forwarded, with explicit browser origins',()=
   assert.equal(valid("null"),false);
   assert.equal(acceptsPublicRoute("/api/ai/chat","POST"),true);
   assert.equal(acceptsPublicRoute("/api/ai/run","POST"),false);
+  assert.equal(acceptsPublicRoute("/api/ai/translate","POST"),true);
+  assert.equal(acceptsPublicRoute("/api/ai/translate","GET"),false);
   assert.equal(acceptsPublicRoute("/api/files/state/test","GET"),false);
   assert.equal(acceptsPublicRoute("/api/settings/credentials/store/MAIN_PASSWORD","PUT"),false);
   assert.equal(acceptsPublicRoute("/api/settings/credentials/ai-client-worker/OPENAI_API_TOKEN","PUT"),true);

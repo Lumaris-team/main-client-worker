@@ -1,4 +1,5 @@
-import { nextPendingDate } from '../src/backend/database/tasks.ts';
+import './resolve.mjs';
+const {nextPendingDate}=await import('../src/backend/database/tasks.ts');
 import test from 'node:test';
 import assert from 'node:assert/strict';
 

@@ -48,11 +48,11 @@ export async function aiProxy(env, subPath, method, body, headers, search = "") 
 export async function aiRun(env, {
   model, prompt, maxTokens, gateway = "workspace",
   conversationId, conversationName, titleGenerationModel,
-  context, userId, webSearch, webSearchQuery, image, plan,
+  context, userId, webSearch, webSearchQuery, image, plan, chatPreferences,
 }) {
   const data = await aiFetch(env, "run", {
     method: "POST",
-    body: { model, prompt, maxTokens, gateway, conversationId, conversationName, titleGenerationModel, context, userId, webSearch, webSearchQuery, image, plan },
+    body: { model, prompt, maxTokens, gateway, conversationId, conversationName, titleGenerationModel, context, userId, webSearch, webSearchQuery, image, plan, chatPreferences },
   });
   return {
     ok: !!data?.ok,
