@@ -3,8 +3,8 @@
 ## Chemin d’une demande
 
 1. Le client authentifié envoie `POST /api/luma/turn` avec le texte reconnu ou écrit. L’audio brut ne va pas dans D1.
-2. `main-client-worker` passe à `luma-client-worker` l’inventaire complet des D1 rattachées à ce compte client, leurs usages et les noms/usages de toutes leurs tables, sans colonnes. Les bases globales du service de messagerie ne sont pas liées au worker client et ne sont donc pas annoncées comme accessibles.
-3. Luma choisit au plus deux tables. Le worker principal vérifie les noms dans `src/backend/luma/catalog.ts` puis transmet uniquement les descriptions de colonnes non sensibles des tables choisies.
+2. `main-client-worker` passe à `luma-client-worker` les noms et usages des D1 accessibles, sans tables ni colonnes. Les bases globales du service de messagerie ne sont pas liées au worker client et ne sont donc pas annoncées comme accessibles.
+3. Luma choisit au plus deux bases; le worker principal renvoie uniquement les noms et usages des tables de ces bases. Luma choisit ensuite au plus deux tables, que le worker principal valide dans `src/backend/luma/catalog.ts` avant d’envoyer leurs colonnes non sensibles.
 4. Les lectures sont générées depuis des colonnes connues, des filtres paramétrés et un maximum de cinq lignes. Aucun SQL ne vient du modèle.
 5. Pour une écriture, le worker principal n’accepte que les champs listés dans `WRITE_COLUMNS`. Une seconde génération, dans le contexte `ai.luma_guard`, doit approuver la modification avec un modèle différent. La réponse contient un aperçu et expire après cinq minutes.
 6. `POST /api/luma/confirm` n’applique qu’une seule ligne après `confirm: true`; une annulation ou un refus n’écrit pas de donnée. Les suppressions ne sont pas un outil disponible.
