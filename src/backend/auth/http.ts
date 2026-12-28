@@ -23,7 +23,8 @@ export function acceptTransport(request) {
 export async function readBody(request, path) {
   if (!request.body || ["GET","HEAD"].includes(request.method)) return {};
   const large = /^\/api\/(files\/upload|learning\/|settings\/import)/.test(path);
-  const limit = path.startsWith("/api/auth/") ? 16384 : large ? 64*1024*1024 : 4*1024*1024;
+  const lumaAudio = path === "/api/luma/transcribe";
+  const limit = path.startsWith("/api/auth/") ? 16384 : large ? 64*1024*1024 : lumaAudio ? 16*1024*1024 : 4*1024*1024;
   if (Number(request.headers.get("Content-Length")) > limit) throw new RangeError();
   const type = request.headers.get("Content-Type") || "";
   const reader = request.body.getReader();

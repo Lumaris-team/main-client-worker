@@ -8,6 +8,7 @@ import { CheckGradesWorkflow } from "./workflows/check_grades.js";
 // mega-client-worker, both reached through service bindings — this worker
 // only proxies /api/ed/* and /api/files/* requests to them.
 import { aiProxy, aiModels } from "./backend/ai_client.js";
+import { LumaFunction } from "./backend/luma/index.js";
 import { Cache } from "./backend/cache/index.js";
 import { Auth } from "./backend/auth/index.js";
 import { verifySessionToken } from "./backend/auth/session.js";
@@ -143,6 +144,10 @@ async function handle(request, env, ctx) {
           });
           resp = await grant.json();
           if (!grant.ok || !resp?.grant) return failure(503,"unavailable");
+        } else if (url.pathname === "/api/luma" || url.pathname.startsWith("/api/luma/")) {
+          const sub = url.pathname.slice("/api/luma".length).replace(/^\/+/, "");
+          const result = await LumaFunction(env, sub, method, body, session.payload);
+          return new Response(result.body, { status: result.status, headers: { ...corsHeaders, "Cache-Control": "no-store" } });
         } else if (url.pathname === "/api/ed/marks" || url.pathname === "/api/ed/marks/") {
           resp = await EdMarksFunction(env, method, body);
         } else if (url.pathname === "/api/ed/import" && method === "POST") {
