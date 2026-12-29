@@ -60,7 +60,7 @@ const LEGACY_KEYS = {
 
 const SETTING_RE = /^[a-z0-9_]{1,60}$/;
 const WIDGET_ENUM_VALUES = {
-  widget_background_style: ["lumaris", "app", "gradient", "liquid_glass", "basic", "solid"],
+  widget_background_style: ["lumaris", "app", "gradient", "liquid_glass", "system", "basic", "solid"],
   widget_gradient_style: ["linear", "radial"],
   widget_font_family: ["system", "rounded", "serif", "monospaced"],
   widget_font_weight: ["400", "500", "600", "700", "800"],
