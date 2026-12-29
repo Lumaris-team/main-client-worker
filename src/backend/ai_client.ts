@@ -8,7 +8,7 @@
 //   run                                      → internal model call
 //     (workspace features pass gateway: "workspace")
 
-async function aiFetch(env, pathWithQuery, { method = "POST", body, headers }: any = {}) {
+async function aiFetch(env, pathWithQuery, { method = "POST", body, headers, allowError = false }: any = {}) {
   if (!env.AI_CLIENT) {
     throw new Error("AI_CLIENT service binding is not configured");
   }
@@ -30,7 +30,7 @@ async function aiFetch(env, pathWithQuery, { method = "POST", body, headers }: a
   }
   const res = await env.AI_CLIENT.fetch(new Request(`https://ai.internal/${pathWithQuery}`, init));
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
+  if (!res.ok || (data?.error && !allowError)) {
     throw new Error(data?.error || `AI worker error (${res.status})`);
   }
   return data;
@@ -97,7 +97,7 @@ export async function aiModels(env, provider) {
 }
 
 export async function aiProviders(env, subpath = "", method = "GET", body = {}, search = "") {
-  return await aiFetch(env, `providers${subpath}${search}`, { method, body });
+  return await aiFetch(env, `providers${subpath}${search}`, { method, body, allowError: true });
 }
 
 // AI usage limits (settings stats page).

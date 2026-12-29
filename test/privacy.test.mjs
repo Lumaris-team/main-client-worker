@@ -33,7 +33,7 @@ test('body limits also cover streamed requests and preserve multipart fields',as
   assert.equal((await readBody(req(form),'/api/files/upload')).get('name'),'Mathématiques');
 });
 test('export, import and mirror skip service state and the privacy choice',async()=>{
-  for (const name of ['Ed_SESSION','ed_device','ed_imports','privacy_choices','device_tokens','_cf_META']) {
+  for (const name of ['Ed_SESSION','ed_device','ed_imports','privacy_choices','device_tokens','ai_provider_secrets','ai_provider_usage_daily','_cf_META']) {
     assert.equal(portableTable(name),false);
   }
   const db={prepare:sql=>{

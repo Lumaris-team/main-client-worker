@@ -32,42 +32,13 @@ The settings service provides comprehensive user preference management and platf
 
 ## 📦 Available Modules
 
-### Statistics Module (`stats.js`)
+### Statistics Module (`stats.ts`)
 
-**Purpose**: Track and report platform usage statistics
-
-**Key Function**:
-```javascript
-export async function StatsFunction(env)
-```
-
-**Features**:
-- User activity tracking
-- Feature usage statistics
-- Performance metrics
-- Engagement analytics
-- System health monitoring
-
-**Response Structure**:
-```javascript
-{
-  totalUsers: Number,
-  activeUsers: Number,
-  totalSessions: Number,
-  averageSessionDuration: Number,
-  featureUsage: {
-    ai: Number,
-    files: Number,
-    notes: Number,
-    tools: Number
-  },
-  systemHealth: {
-    uptime: Number,
-    errorRate: Number,
-    responseTime: Number
-  }
-}
-```
+`StatsFunction(env)` reports file storage, every D1 binding (including logical table sizes),
+AI usage, and an account-wide 30-day Worker request series. D1 sizes come from read-only
+`PRAGMA` queries. Worker invocation analytics are requested through the internal updater
+service binding; the Cloudflare token never reaches the client. The free-tier limits in the
+response are labelled as references because an account can use a paid or custom plan.
 
 ### Customization Module (`customization.js`)
 
@@ -106,26 +77,32 @@ export async function CustomizationFunction(env, subpath, method, body, session)
 
 ### GET `/api/settings/stats`
 
-Get platform usage statistics.
+Get storage, D1, AI, and Worker request statistics.
 
 **Response**:
 ```json
 {
-  "totalUsers": 1250,
-  "activeUsers": 450,
-  "totalSessions": 15000,
-  "averageSessionDuration": 1800,
-  "featureUsage": {
-    "ai": 3200,
-    "files": 2800,
-    "notes": 4100,
-    "tools": 1900
+  "storage": { "totalBytes": 0, "capacityGB": 20, "items": [] },
+  "d1": {
+    "totalBytes": 0,
+    "capacityGB": 5,
+    "limitScope": "account",
+    "databaseCount": 8,
+    "availableDatabaseCount": 8,
+    "items": [],
+    "tables": []
   },
-  "systemHealth": {
-    "uptime": 99.9,
-    "errorRate": 0.1,
-    "responseTime": 150
-  }
+  "workers": {
+    "available": true,
+    "periodDays": 30,
+    "requestsToday": 0,
+    "requests30d": 0,
+    "errors30d": 0,
+    "dailyLimitReference": 100000,
+    "limitScope": "account",
+    "daily": [{ "date": "2026-12-29", "requests": 0, "errors": 0 }]
+  },
+  "ai": { "daily": { "used": null, "unit": "tokens" } }
 }
 ```
 
@@ -138,7 +115,7 @@ const response = await fetch('/api/settings/stats', {
 });
 
 const stats = await response.json();
-console.log('Active users:', stats.activeUsers);
+console.log('Worker requests today:', stats.resp.workers.requestsToday);
 ```
 
 ### GET `/api/settings/customization`

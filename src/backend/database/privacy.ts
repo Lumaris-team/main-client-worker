@@ -1,5 +1,5 @@
 // Internal service state never belongs in the iOS mirror, export or import.
-const privateTables = new Set(["ed_session","ed_device","ed_imports","device_tokens","privacy_choices","session_tokens"]);
+const privateTables = new Set(["ed_session","ed_device","ed_imports","device_tokens","privacy_choices","session_tokens","ai_provider_secrets","ai_provider_usage_daily"]);
 export function portableTable(name) {
   return typeof name === "string" && !privateTables.has(name.toLowerCase()) &&
     !/^(?:sqlite_|_cf_|d1_migrations$)/i.test(name);
