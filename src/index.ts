@@ -121,6 +121,8 @@ async function handle(request, env, ctx) {
         const parentOk =
           ((url.pathname === "/api/tasks/list" || url.pathname === "/api/tasks/meta") && method === "POST") ||
           (url.pathname === "/api/subjects/list" && method === "POST") ||
+          // Register/unregister this device's own push token, nothing else.
+          (url.pathname === "/api/devices" && method === "POST") ||
           ((url.pathname === "/api/ed/marks" || url.pathname === "/api/ed/marks/") && method === "GET") ||
           (url.pathname === "/api/ed/grades" && method === "GET") ||
           (url.pathname === "/api/ed/timetable" && method === "GET") ||
@@ -305,7 +307,7 @@ async function handle(request, env, ctx) {
           const subpath = url.pathname.slice("/api/settings/ai-providers".length);
           resp = await aiProviders(env, subpath, method, body, url.search);
         } else if (url.pathname === "/api/devices" || url.pathname === "/api/devices/") {
-          resp = await DevicesFunction(env, method, body);
+          resp = await DevicesFunction(env, method, body, session.payload);
         } else if (url.pathname === "/api/tasks" || url.pathname === "/api/tasks/" || url.pathname.startsWith("/api/tasks/")) {
           resp = await TasksFunction(env, url.pathname.slice("/api/tasks/".length), method, body, session.payload);
         } else if (url.pathname === "/api/subjects" || url.pathname === "/api/subjects/" || url.pathname.startsWith("/api/subjects/")) {
