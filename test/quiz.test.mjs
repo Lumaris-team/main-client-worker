@@ -40,7 +40,8 @@ test('only the creator registers a quiz, the internal guest check returns only a
     return Response.json({ok:true});
   });
   const create = (user,grader_model='org/example:free')=>QuizFunction(env,'create','POST',{
-    scope:'chapter',chapter_id:1,grader_provider:'openrouter',grader_model
+    scope:'chapter',chapter_id:1,grader_provider:'openrouter',grader_model,
+    knowledge_report:{enabled:true}
   },user);
   assert.equal((await create('creator','')).status,400);
   assert.equal((await create('')).status,401);
@@ -57,6 +58,7 @@ test('only the creator registers a quiz, the internal guest check returns only a
   const {quiz}=await (await get(fetch_key)).json();
   assert.equal(quiz.questions[0].correct,false);
   assert.equal(quiz.host,'creator');
+  assert.deepEqual(quiz.knowledge_report,{enabled:true});
   let grading;
   env.AI_CLIENT.fetch=async req=>{
     grading=await req.json();
@@ -68,4 +70,53 @@ test('only the creator registers a quiz, the internal guest check returns only a
   assert.deepEqual(grading.plan.providers,[{
     provider:'openrouter',model:'org/example:free',use_search:false,halt_on_error:true,enabled:true
   }]);
+});
+
+test('knowledge report is internal, opt-in and uses one player-specific prompt with the chosen AI plan', async () => {
+  const savedQuiz = {
+    code: '123456', fetch_key: 'secret-key', created_at: Date.now(), host: 'creator', title: 'SVT',
+    knowledge_report: { enabled: true },
+    grader_plan: { providers: [{ provider: 'groq', model: 'llama-3.3-70b-versatile', enabled: true }] },
+    questions: [
+      { id: 0, type: 'choice', prompt: 'Que fait la chlorophylle ?', options: ['Elle absorbe la lumière', 'Elle produit des racines'], correct: 0 },
+      { id: 1, type: 'written', prompt: 'Décris la photosynthèse.', expected: 'Conversion de lumière en énergie chimique.' },
+    ],
+  };
+  const store = new QuizStore({ storage: {
+    get: async () => savedQuiz,
+    put: async () => {}, delete: async () => {}, setAlarm: async () => {},
+  } });
+  let aiRequest;
+  const env = {
+    QUIZ_STORE: { idFromName: code => code, get: () => ({ fetch: request => store.fetch(request) }) },
+    AI_CLIENT: { fetch: async request => {
+      aiRequest = await request.json();
+      return Response.json({ ok: true, response: JSON.stringify({ report: 'Revois le rôle de la chlorophylle, puis reformule les étapes de la photosynthèse.' }) });
+    } },
+  };
+  const denied = await QuizFunction(env, 'report', 'POST', { code: '123456', fetch_key: 'secret-key' }, 'creator');
+  assert.equal(denied.status, 403);
+  const disabled = await QuizFunction(env, 'report', 'POST', { code: '123456', fetch_key: 'bad' }, '', true);
+  assert.equal(disabled.status, 404);
+  const result = await QuizFunction(env, 'report', 'POST', {
+    code: '123456', fetch_key: 'secret-key', pseudo: 'Alice',
+    responses: [
+      { question_id: 0, answer: 1, correct: false, feedback: 'La chlorophylle capte la lumière.' },
+      { question_id: 1, answer: 'La chlorophylle transforme le CO2 en plante.', correct: false },
+    ],
+  }, '', true);
+  assert.equal(result.status, 200);
+  assert.match((await result.json()).report, /chlorophylle/);
+  assert.equal(aiRequest.plan.providers[0].provider, 'groq');
+  assert.match(aiRequest.prompt, /La chlorophylle transforme le CO2 en plante/);
+  assert.match(aiRequest.prompt, /La chlorophylle capte la lumière/);
+  assert.doesNotMatch(aiRequest.prompt, /réponse d'un autre joueur/i);
+});
+
+test('knowledge report requires the quiz creator to enable it', async () => {
+  const savedQuiz = { code: '123456', fetch_key: 'secret-key', created_at: Date.now(), knowledge_report: { enabled: false }, questions: [{ id: 0, type: 'truefalse', prompt: 'Q', correct: true }] };
+  const store = new QuizStore({ storage: { get: async () => savedQuiz, put: async () => {}, delete: async () => {}, setAlarm: async () => {} } });
+  const env = { QUIZ_STORE: { idFromName: code => code, get: () => ({ fetch: request => store.fetch(request) }) }, AI_CLIENT: { fetch: async () => { throw new Error('must not call AI'); } } };
+  const result = await QuizFunction(env, 'report', 'POST', { code: '123456', fetch_key: 'secret-key', responses: [] }, '', true);
+  assert.equal(result.status, 403);
 });

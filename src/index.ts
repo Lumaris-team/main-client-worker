@@ -90,12 +90,12 @@ async function handle(request, env, ctx) {
     }
 
     if (url.pathname.startsWith("/api/")) {
-      // LumaQuiz internals: info/fetch/grade are only reachable through the
+      // LumaQuiz internals: info/fetch/grade/report are only reachable through the
       // service-binding hostname ("main-client-worker") — public traffic
       // always arrives on the account workers.dev hostname, so this cannot
       // be spoofed. fetch_key inside the quiz record authenticates each call.
       const isQuizInternal = url.origin === "https://main-client-worker" && method === "POST" &&
-        ["/api/quiz/info", "/api/quiz/fetch", "/api/quiz/grade"].includes(url.pathname);
+        ["/api/quiz/info", "/api/quiz/fetch", "/api/quiz/grade", "/api/quiz/report"].includes(url.pathname);
       // Every data route requires a valid JWT in the Authorization header.
       // /api/auth/* are intentionally reachable without one (they bootstrap the login + token exchange).
       const authHeader = headers.get("Authorization") || "";
@@ -122,7 +122,9 @@ async function handle(request, env, ctx) {
           ((url.pathname === "/api/tasks/list" || url.pathname === "/api/tasks/meta") && method === "POST") ||
           (url.pathname === "/api/subjects/list" && method === "POST") ||
           ((url.pathname === "/api/ed/marks" || url.pathname === "/api/ed/marks/") && method === "GET") ||
-          (url.pathname === "/api/ed/grades" && method === "GET");
+          (url.pathname === "/api/ed/grades" && method === "GET") ||
+          (url.pathname === "/api/ed/timetable" && method === "GET") ||
+          (url.pathname === "/api/ed/homeworks" && method === "GET");
         if (!parentOk) {
           return new Response(JSON.stringify({ error: "forbidden", reason: "parent_read_only" }), {
             status: 403,
