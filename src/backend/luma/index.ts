@@ -247,7 +247,7 @@ async function turn(env: any, body: any, userId: string) {
   for (let count = 0; count < 5; count++) {
     if (action.type === "inspect_databases") {
       const databases = selectedDatabaseCatalog(action);
-      if (!databases.length) return { text: "Je ne trouve pas les espaces de données nécessaires. Peux-tu préciser ce que tu veux consulter ?", events };
+      if (!databases.length) return { text: "Je ne trouve pas les espaces de données nécessaires. Peux-tu préciser ce que tu veux consulter ?", show: true, events };
       allowedDatabases = new Set(databases.map(item => item.database));
       if (action.speech) events.push({ phase: "analyse", text: String(action.speech).slice(0, 220) });
       action = await callLuma(env, "/continue", "POST", {
@@ -259,7 +259,7 @@ async function turn(env: any, body: any, userId: string) {
     }
     if (action.type === "inspect") {
       selected = selectedSchemas(action, allowedDatabases);
-      if (!selected.length) return { text: "Je ne trouve pas les tables nécessaires. Peux-tu préciser ce que tu veux consulter ?", events };
+      if (!selected.length) return { text: "Je ne trouve pas les tables nécessaires. Peux-tu préciser ce que tu veux consulter ?", show: true, events };
       if (action.speech) events.push({ phase: "analyse", text: String(action.speech).slice(0, 220) });
       action = await callLuma(env, "/continue", "POST", { user_id: userId, turn_id: action.turn_id, result: { type: "schemas", tables: selected } });
       continue;
@@ -275,7 +275,7 @@ async function turn(env: any, body: any, userId: string) {
         const proposal = await guardUpdate(env, userId, text, action, String(action.model || ""));
         const speech = String(action.speech || `Je peux ${proposal.summary.toLowerCase()}. Confirme dans la fenêtre pour l'appliquer.`).slice(0, MAX_REPLY);
         await callLuma(env, "/record", "POST", { role: "assistant", text: speech });
-        return { text: speech, events, pending: proposal };
+        return { text: speech, show: true, events, pending: proposal };
       } catch (error) {
         const reason = error instanceof Error ? error.message : "guard_denied";
         action = await callLuma(env, "/continue", "POST", { user_id: userId, turn_id: action.turn_id, result: { type: "write_refused", reason: reason === "guard_denied" ? "La vérification de sécurité a refusé cette action." : "La modification ne peut pas être vérifiée de façon indépendante." } });
@@ -283,9 +283,9 @@ async function turn(env: any, body: any, userId: string) {
       }
     }
     const answer = String(action.text || "Je n'ai pas pu terminer. Peux-tu reformuler ?").slice(0, MAX_REPLY);
-    return { text: answer, events, provider: action.provider, model: action.model };
+    return { text: answer, show: action.show !== false, events, provider: action.provider, model: action.model };
   }
-  return { text: "J'ai atteint la limite de vérifications pour cette demande. Reformule-la avec une seule action.", events };
+  return { text: "J'ai atteint la limite de vérifications pour cette demande. Reformule-la avec une seule action.", show: true, events };
 }
 
 export async function LumaFunction(env: any, path: string, method: string, body: any, payload: any) {
@@ -295,11 +295,7 @@ export async function LumaFunction(env: any, path: string, method: string, body:
     if (path === "turn" && method === "POST") return jsonResponse(await turn(env, body, userId));
     if (path === "confirm" && method === "POST") {
       const result = await commitPending(env, userId, body);
-      await callLuma(env, "/record", "POST", {
-        role: "assistant",
-        text: result.confirmed ? "C’est fait, la modification est enregistrée." : "D’accord, je n’ai rien changé.",
-      });
-      return jsonResponse(result);
+      return jsonResponse({ ...result, show: false, text: result.confirmed ? "C’est fait, la modification est enregistrée." : "D’accord, je n’ai rien changé." });
     }
     if (path === "history" && method === "GET") return jsonResponse(await callLuma(env, `/history?user_id=${encodeURIComponent(userId)}`, "GET"));
     if (path === "reset" && method === "POST") return jsonResponse(await callLuma(env, "/reset", "POST", { user_id: userId }));
