@@ -1,16 +1,25 @@
 import { aiRun, aiTranscribe } from "../ai_client.js";
 import { LUMA_DATABASES, lumaTable } from "./catalog.js";
+import { TasksFunction } from "../database/tasks.js";
+import { EdMarksFunction } from "../database/ed_marks.js";
+import { WorkspaceFunction } from "../settings/workspace.js";
 
 const MAX_REPLY = 1800;
+const WRITE_POLICIES = new Set(["read_only", "confirm_written", "confirm_voice", "direct"]);
+const INITIATIVES = new Set(["guided", "balanced", "autonomous"]);
 const SENSITIVE_COLUMN = /^(?:raw|headers?|authorization|auth|access_?token|refresh_?token|push_?token|token|gtk|password|secret|session_?id|auth_?session_?id|login_?session_?id|jwt|cookie|credential|private_?key|api_?key|user_?id)$|(?:^|_)(?:raw|headers?|access_?token|refresh_?token|push_?token|token|gtk|password|secret|jwt|cookie|credential|private_?key|api_?key)(?:_|$)/i;
+const IMMUTABLE_COLUMN = /^(?:id|task_id|lesson_id|mark_id|template_id|job_id|message_id|conversation_id|event_id|token_id|user_id|created_at|updated_at|received_at|first_seen|last_seen|last_changed|signature|content_signature|prev_raw|task_change_sig|source|is_new|deleted|status|expires_at|rowid)$/i;
 const WRITE_COLUMNS: Record<string, Set<string>> = {
-  "timetable.tasks": new Set(["title", "text_body", "comments", "is_done", "priority_id", "attention_level_id", "remind", "remind_date"]),
-  "timetable.repeat_tasks": new Set(["title", "text_body", "comments", "is_done", "priority_id", "attention_level_id", "remind", "remind_date"]),
-  "timetable.events": new Set(["title", "text_body", "comments", "is_done", "priority_id", "remind", "remind_date"]),
-  "timetable.repeat_events": new Set(["title", "text_body", "comments", "is_done", "priority_id", "remind", "remind_date"]),
-  "subjects_data.chapters": new Set(["lesson_name", "lesson_description", "body", "comments", "teacher_notes"]),
+  "timetable.tasks": new Set(["title", "text_body", "comments", "is_done", "subject_id", "chapter_id", "chapter_part_id", "steps", "periods", "flags_id", "labels_id", "type_id", "methods_id", "path", "priority_id", "attention_level_id", "attachements_id", "urls", "ai_comments", "remind", "remind_date", "additional_data", "is_homework", "homeworks_id", "push_tasks", "linked_action", "duration", "scope", "after_class", "daypart", "slot", "validated", "learn_method"]),
+  "timetable.repeat_tasks": new Set(["title", "text_body", "comments", "subject_id", "chapter_id", "chapter_part_id", "steps", "periods", "flags_id", "labels_id", "type_id", "methods_id", "path", "priority_id", "attention_level_id", "attachements_id", "urls", "ai_comments", "remind", "remind_date", "additional_data", "scope", "after_class", "daypart", "slot", "frequency", "excludes_periods", "linked_action", "duration", "validated", "learn_method"]),
+  "timetable.events": new Set(["title", "text_body", "comments", "is_done", "steps", "periods", "flags_id", "labels_id", "path", "priority_id", "attachements_id", "urls", "ai_comments", "remind", "remind_date", "additional_data", "push_tasks", "linked_action", "duration", "scope", "after_class", "daypart", "slot"]),
+  "timetable.repeat_events": new Set(["title", "text_body", "comments", "steps", "periods", "flags_id", "labels_id", "path", "priority_id", "attachements_id", "urls", "ai_comments", "remind", "remind_date", "additional_data", "frequency", "excludes_periods", "linked_action", "duration", "scope", "after_class", "daypart", "slot", "validated"]),
+  "subjects_data.subjects": new Set(["subject_name", "ed_subject_id", "ed_subject_code", "ed_subject_name", "ai_comments", "comments", "tests_comments", "methods", "teacher_notes", "attachements_id", "is_foreign_language", "foreign_language", "icon_id", "chapters_diagram", "graphs", "has_calculator", "has_converter", "has_readings", "exam_templates", "error_log"]),
+  "subjects_data.chapters": new Set(["lesson_name", "lesson_description", "body", "comments", "teacher_notes", "ai_comments", "tests_date", "flashcards", "tests", "tests_results", "linked_files", "linked_quizlets", "linked_websites", "is_method", "is_yearly", "methods", "session_date", "awaiting_evaluation", "review_plan", "attachements_id", "mastery", "gaps", "diagram", "mind_card", "error_log", "definitions", "key_concepts", "translations", "lesson_scope", "evaluations", "is_book"]),
+  "school_data.ed_marks": new Set(["periode", "matiere", "titre", "note", "note_sur", "coefficient", "non_significatif", "date", "date_saisie", "classe_moyenne", "classe_min", "classe_max", "commentaire"]),
   "settings.workspace_prefs": new Set(["value"]),
 };
+const WRITE_BLOCKED_TABLES = new Set(["luma_data.luma_turns", "luma_data.luma_pending_actions", "luma_data.luma_messages", "timetable.device_tokens", "settings.securities", "settings.accounts"]);
 const WRITE_KEYS: Record<string, string[]> = {
   "timetable.tasks": ["task_id"],
   "timetable.repeat_tasks": ["task_id"],
@@ -22,17 +31,36 @@ const WRITE_KEYS: Record<string, string[]> = {
 function safeUserId(payload: any) {
   return String(payload?.sub || payload?.username || payload?.email || "").slice(0, 180);
 }
+function normalizedWritePolicy(value: unknown) {
+  const policy = String(value || "confirm_written");
+  return WRITE_POLICIES.has(policy) ? policy : "confirm_written";
+}
+function normalizedInitiative(value: unknown) {
+  const level = String(value || "balanced");
+  return INITIATIVES.has(level) ? level : "balanced";
+}
 function jsonResponse(resp: any, status = 200) { return Response.json({ resp }, { status, headers: { "Cache-Control": "no-store" } }); }
 function quote(value: string) { return `"${value.replaceAll('"', '""')}"`; }
 function allowedColumns(database: string, table: string) {
   const meta = lumaTable(database, table);
   return meta ? meta.columns.filter(column => !SENSITIVE_COLUMN.test(column.name)) : [];
 }
+function writableColumns(database: string, table: string) {
+  const key = `${database}.${table}`;
+  if (WRITE_BLOCKED_TABLES.has(key) || database === "luma_data" || SENSITIVE_COLUMN.test(table)) return null;
+  if (WRITE_COLUMNS[key]) return WRITE_COLUMNS[key];
+  const meta = lumaTable(database, table);
+  if (!meta) return null;
+  // Account D1s are already scoped to the current session. For tables that do
+  // not have a dedicated business API, allow only non-sensitive, non-key
+  // scalar columns; the independent guard still approves every write.
+  return new Set(meta.columns.filter(column => !SENSITIVE_COLUMN.test(column.name) && !IMMUTABLE_COLUMN.test(column.name)).map(column => column.name));
+}
 function databaseCatalog() {
   return LUMA_DATABASES.map(db => ({ database: db.name, description: db.description }));
 }
 function selectedDatabaseCatalog(action: any) {
-  const requested = Array.isArray(action?.databases) ? action.databases.slice(0, 2) : [];
+  const requested = Array.isArray(action?.databases) ? action.databases.slice(0, 12) : [];
   const selected: any[] = [];
   const seen = new Set<string>();
   for (const raw of requested) {
@@ -65,6 +93,15 @@ function safeScalar(value: unknown) {
   if (typeof value === "string") return value.slice(0, 2400);
   return null;
 }
+function safeWriteValue(value: unknown) {
+  const scalar = safeScalar(value);
+  if (scalar !== null || value === null) return scalar;
+  if (Array.isArray(value) || (value && typeof value === "object")) {
+    const json = JSON.stringify(value);
+    return json.length <= 12000 ? json : null;
+  }
+  return null;
+}
 function safeRow(row: Record<string, unknown>, database: string) {
   return Object.fromEntries(Object.entries(row).filter(([key]) => !SENSITIVE_COLUMN.test(key) && !(database === "emails" && key === "raw"))
     .map(([key, value]) => [key, typeof value === "string" ? value.slice(0, 1200) : safeScalar(value)]));
@@ -82,7 +119,7 @@ async function callLuma(env: any, path: string, method: string, body?: any) {
 }
 
 function selectedSchemas(action: any, allowedDatabases: Set<string>) {
-  const requested = Array.isArray(action?.tables) ? action.tables.slice(0, 2) : [];
+  const requested = Array.isArray(action?.tables) ? action.tables.slice(0, 12) : [];
   const selected: any[] = [];
   const seen = new Set<string>();
   for (const item of requested) {
@@ -103,8 +140,8 @@ async function readRows(env: any, action: any, selected: any[]) {
   const db = meta && env[database];
   if (!meta || !selectedTable || !db?.prepare) throw new Error("table_not_selected");
   const columnSet = new Set<string>(allowedColumns(database, table).map(column => column.name));
-  const requested = Array.isArray(action.columns) ? action.columns.filter((name: unknown) => typeof name === "string" && columnSet.has(name)).slice(0, 8) : [];
-  const columns = requested.length ? requested : [...columnSet].slice(0, 8);
+  const requested = Array.isArray(action.columns) ? action.columns.filter((name: unknown) => typeof name === "string" && columnSet.has(name)).slice(0, 12) : [];
+  const columns = requested.length ? requested : [...columnSet].slice(0, 12);
   if (!columns.length) throw new Error("no_readable_columns");
   const where: string[] = [];
   const values: unknown[] = [];
@@ -119,7 +156,7 @@ async function readRows(env: any, action: any, selected: any[]) {
   }
   const orderColumn = String(action?.orderBy?.column || "");
   const order = columnSet.has(orderColumn) ? ` ORDER BY ${quote(orderColumn)} ${action.orderBy.direction === "asc" ? "ASC" : "DESC"}` : "";
-  const limit = Math.max(1, Math.min(5, Math.trunc(Number(action?.limit) || 5)));
+  const limit = Math.max(1, Math.min(10, Math.trunc(Number(action?.limit) || 5)));
   const sql = `SELECT ${columns.map(quote).join(", ")} FROM ${quote(table)}${where.length ? ` WHERE ${where.join(" AND ")}` : ""}${order} LIMIT ${limit}`;
   const result = await db.prepare(sql).bind(...values).all();
   return (result.results || []).map((row: any) => safeRow(row, database));
@@ -127,23 +164,58 @@ async function readRows(env: any, action: any, selected: any[]) {
 
 function typedChanges(database: string, table: string, changes: any, key?: Record<string, unknown>) {
   const meta = lumaTable(database, table);
-  const allowed = WRITE_COLUMNS[`${database}.${table}`];
+  const allowed = writableColumns(database, table);
   if (!meta || !allowed || !changes || typeof changes !== "object" || Array.isArray(changes)) throw new Error("write_not_allowed");
   const result: Record<string, unknown> = {};
-  for (const [key, raw] of Object.entries(changes).slice(0, 6)) {
+  for (const [key, raw] of Object.entries(changes).slice(0, 24)) {
     if (!allowed.has(key) || !meta.columns.some(column => column.name === key)) throw new Error("write_column_not_allowed");
-    if (raw !== null && typeof raw !== "string" && typeof raw !== "boolean" && typeof raw !== "number") throw new Error("write_value_not_scalar");
-    if (typeof raw === "string" && raw.length > 5000) throw new Error("write_value_too_long");
+    const value = safeWriteValue(raw);
+    if (value === null && raw !== null) throw new Error("write_value_not_scalar");
+    if (typeof value === "string" && value.length > 12000) throw new Error("write_value_too_long");
     if (key === "is_done" || key === "remind") {
-      if (raw === true || raw === 1 || raw === "1") result[key] = 1;
-      else if (raw === false || raw === 0 || raw === "0") result[key] = 0;
+      if (value === true || value === 1 || value === "1") result[key] = 1;
+      else if (value === false || value === 0 || value === "0") result[key] = 0;
       else throw new Error("write_boolean_invalid");
-    } else result[key] = raw;
+    } else if (["non_significatif", "is_foreign_language", "has_calculator", "has_converter", "has_readings", "is_book", "is_method", "is_yearly", "awaiting_evaluation", "is_homework", "push_tasks", "validated"].includes(key)) {
+      if (value === true || value === 1 || value === "1" || value === "true") result[key] = 1;
+      else if (value === false || value === 0 || value === "0" || value === "false") result[key] = 0;
+      else result[key] = value;
+    } else result[key] = value;
   }
   if (!Object.keys(result).length) throw new Error("empty_change");
   if (database === "settings" && table === "workspace_prefs") {
     const setting = String(key?.setting || "");
     if (setting.length > 120 || !setting.startsWith("luma.")) throw new Error("preference_out_of_scope");
+  }
+  return result;
+}
+
+function typedCreate(database: string, table: string, fields: any, userId: string) {
+  const allowed = writableColumns(database, table);
+  const meta = lumaTable(database, table);
+  if (!meta || !allowed || !fields || typeof fields !== "object" || Array.isArray(fields)) throw new Error("create_not_allowed");
+  if (["luma_data", "emails", "storage", "device_tokens"].includes(database)) throw new Error("create_not_allowed");
+  const result: Record<string, unknown> = {};
+  for (const [name, raw] of Object.entries(fields).slice(0, 32)) {
+    if (database === "settings" && table === "workspace_prefs" && name === "setting") continue;
+    if (!allowed.has(name) || !meta.columns.some(column => column.name === name) || SENSITIVE_COLUMN.test(name) || IMMUTABLE_COLUMN.test(name)) throw new Error("create_column_not_allowed");
+    const value = safeWriteValue(raw);
+    if (value === null && raw !== null) throw new Error("create_value_not_scalar");
+    if (typeof value === "string" && value.length > 12000) throw new Error("create_value_too_long");
+    if (["is_done", "remind", "non_significatif", "is_foreign_language", "has_calculator", "has_converter", "has_readings", "is_book", "is_method", "is_yearly", "awaiting_evaluation", "is_homework", "push_tasks", "validated"].includes(name)) {
+      result[name] = [true, 1, "1", "true"].includes(value as any) ? 1 : [false, 0, "0", "false"].includes(value as any) ? 0 : value;
+    } else result[name] = value;
+  }
+  if (!Object.keys(result).length) throw new Error("empty_create");
+  if (database === "school_data" && table === "ed_marks") {
+    if (!String(result.matiere || "").trim() || result.note === undefined) throw new Error("evaluation_fields_required");
+  }
+  if (database === "timetable" && ["tasks", "repeat_tasks", "events", "repeat_events"].includes(table) && !String(result.title || "").trim()) throw new Error("task_title_required");
+  if (database === "settings" && table === "workspace_prefs") {
+    const setting = String((fields as any).setting || "");
+    if (!setting.startsWith("luma.")) throw new Error("preference_out_of_scope");
+    result.setting = setting;
+    result.user_id = userId;
   }
   return result;
 }
@@ -174,7 +246,31 @@ async function existingRow(env: any, database: string, table: string, key: Recor
   return row ? { values: safeRow(row, database), rowid: Number(row.__luma_rowid) } : null;
 }
 
-async function guardUpdate(env: any, userId: string, userRequest: string, action: any, currentModel: string) {
+async function securityApproval(env: any, userId: string, userRequest: string, database: string, table: string, before: any, changes: any, summary: string, currentModel: string) {
+  const prompt = `Tu es une IA indépendante de contrôle de sécurité. Réponds uniquement en JSON {"allow":true|false,"reason":"courte raison"}. Refuse toute suppression, écrasement massif, changement d'authentification, secret, token, sécurité, export de données ou action qui ne correspond pas à la demande. N'approuve que l'écriture précise, limitée et réversible ci-dessous.
+Demande explicite de la personne: ${String(userRequest).slice(0,1200)}
+Domaine/table autorisé: ${database}.${table}
+État actuel (vide pour une création): ${JSON.stringify(before || {}).slice(0,3500)}
+Champs proposés: ${JSON.stringify(changes).slice(0,5000)}
+Résumé proposé: ${String(summary || "").slice(0,500)}`;
+  const check = await aiRun(env, { model: "@cf/meta/llama-3.3-70b-instruct-fp8-fast", prompt, maxTokens: 180, gateway: "chat", context: "luma_guard", userId });
+  if (!check.ok || !check.response || !check.model || check.model === currentModel) throw new Error("guard_model_unavailable_or_not_independent");
+  let decision: any;
+  try { decision = JSON.parse(String(check.response).replace(/^```json\s*/i, "").replace(/\s*```$/, "")); } catch { throw new Error("guard_invalid_response"); }
+  if (decision?.allow !== true) throw new Error("guard_denied");
+  return String(check.model);
+}
+
+async function queuePending(env: any, userId: string, database: string, table: string, key: Record<string, unknown>, before: any, changes: any, summary: string, confirmationMode: string, guardModel: string) {
+  const id = crypto.randomUUID();
+  const expires = new Date(Date.now() + 5 * 60 * 1000).toISOString();
+  await env.luma_data.prepare(`INSERT INTO luma_pending_actions
+    (id,user_id,database_name,table_name,row_key_json,before_json,changes_json,summary,status,expires_at)
+    VALUES (?,?,?,?,?,?,?,?,'pending',?)`).bind(id, userId, database, table, JSON.stringify(key), JSON.stringify(before || {}), JSON.stringify(changes), summary, expires).run();
+  return { id, summary, before: before || {}, changes, expires_at: expires, confirmation_mode: confirmationMode, guard_model: guardModel };
+}
+
+async function guardUpdate(env: any, userId: string, userRequest: string, action: any, currentModel: string, confirmationMode = "confirm_written") {
   const database = String(action.database || "");
   const table = String(action.table || "");
   const key = typedKey(database, table, action.key, userId);
@@ -182,19 +278,31 @@ async function guardUpdate(env: any, userId: string, userRequest: string, action
   const currentRow = await existingRow(env, database, table, key);
   if (!currentRow) throw new Error("row_not_found");
   const before = currentRow.values;
-  const prompt = `Tu es une IA indépendante de contrôle de sécurité. Réponds uniquement en JSON {"allow":true|false,"reason":"courte raison"}. Refuse toute suppression, écrasement massif, changement d'authentification, secret, token, sécurité, export de données ou action qui ne correspond pas à la demande. N'approuve que la modification précise et réversible ci-dessous.\nDemande explicite de la personne: ${String(userRequest).slice(0,1200)}\nDomaine/table autorisé: ${database}.${table}\nLigne actuelle: ${JSON.stringify(before).slice(0,3500)}\nChamps proposés: ${JSON.stringify(changes).slice(0,2200)}\nRésumé proposé: ${String(action.summary || "").slice(0,500)}`;
-  const check = await aiRun(env, { model: "@cf/meta/llama-3.3-70b-instruct-fp8-fast", prompt, maxTokens: 180, gateway: "chat", context: "luma_guard", userId });
-  if (!check.ok || !check.response || !check.model || check.model === currentModel) throw new Error("guard_model_unavailable_or_not_independent");
-  let decision: any;
-  try { decision = JSON.parse(String(check.response).replace(/^```json\s*/i, "").replace(/\s*```$/, "")); } catch { throw new Error("guard_invalid_response"); }
-  if (decision?.allow !== true) throw new Error("guard_denied");
-  const id = crypto.randomUUID();
-  const expires = new Date(Date.now() + 5 * 60 * 1000).toISOString();
+  const guardModel = await securityApproval(env, userId, userRequest, database, table, before, changes, String(action.summary || "Modification Lumaris"), currentModel);
   const summary = String(action.summary || "Modification Lumaris").slice(0, 500);
-  await env.luma_data.prepare(`INSERT INTO luma_pending_actions
-    (id,user_id,database_name,table_name,row_key_json,before_json,changes_json,summary,status,expires_at)
-    VALUES (?,?,?,?,?,?,?,?,'pending',?)`).bind(id, userId, database, table, JSON.stringify({ ...key, __luma_rowid: currentRow.rowid }), JSON.stringify(before), JSON.stringify(changes), summary, expires).run();
-  return { id, summary, before, changes, expires_at: expires, guard_model: check.model };
+  return queuePending(env, userId, database, table, { ...key, __luma_rowid: currentRow.rowid }, before, changes, summary, confirmationMode, guardModel);
+}
+
+async function guardCreate(env: any, userId: string, userRequest: string, action: any, currentModel: string, confirmationMode = "confirm_written") {
+  const database = String(action.database || "");
+  const table = String(action.table || "");
+  const fields = typedCreate(database, table, action.set, userId);
+  const summary = String(action.summary || `Création dans ${table}`).slice(0, 500);
+  const guardModel = await securityApproval(env, userId, userRequest, database, table, {}, fields, summary, currentModel);
+  return queuePending(env, userId, database, table, { __luma_create: true }, {}, fields, summary, confirmationMode, guardModel);
+}
+
+async function applyCreate(env: any, userId: string, database: string, table: string, fields: Record<string, unknown>) {
+  if (database === "timetable" && ["tasks", "repeat_tasks", "events", "repeat_events"].includes(table)) {
+    return TasksFunction(env, "create", "POST", { table, fields }, { sub: userId });
+  }
+  if (database === "school_data" && table === "ed_marks") {
+    return EdMarksFunction(env, "POST", { action: "create", ...fields });
+  }
+  if (database === "settings" && table === "workspace_prefs") {
+    return WorkspaceFunction(env, "PUT", { setting: fields.setting, value: fields.value }, { sub: userId });
+  }
+  throw new Error("create_table_not_supported");
 }
 
 async function commitPending(env: any, userId: string, body: any) {
@@ -209,6 +317,12 @@ async function commitPending(env: any, userId: string, body: any) {
   const database = String(row.database_name);
   const table = String(row.table_name);
   const savedKey = JSON.parse(row.row_key_json);
+  if (savedKey?.__luma_create === true) {
+    const fields = typedCreate(database, table, JSON.parse(row.changes_json), userId);
+    const created = await applyCreate(env, userId, database, table, fields);
+    await env.luma_data.prepare("UPDATE luma_pending_actions SET status = 'confirmed' WHERE id = ? AND user_id = ? AND status = 'pending'").bind(id, userId).run();
+    return { confirmed: true, created: true, summary: row.summary, result: created };
+  }
   const key = typedKey(database, table, savedKey, userId);
   const rowid = Number(savedKey.__luma_rowid);
   if (!Number.isSafeInteger(rowid)) throw new Error("invalid_confirmation");
@@ -240,7 +354,9 @@ async function turn(env: any, body: any, userId: string) {
   const text = typeof body?.text === "string" ? body.text.trim() : "";
   if (!text || text.length > 5000) throw new Error("invalid_turn");
   if (!env.luma_data?.prepare) throw new Error("luma_database_unavailable");
-  let action = await callLuma(env, "/turn", "POST", { user_id: userId, text, catalog: databaseCatalog() });
+  const writePolicy = normalizedWritePolicy(body?.write_policy);
+  const initiative = normalizedInitiative(body?.initiative);
+  let action = await callLuma(env, "/turn", "POST", { user_id: userId, text, catalog: databaseCatalog(), write_policy: writePolicy, initiative });
   const events: any[] = [];
   let selected: any[] = [];
   let allowedDatabases = new Set<string>();
@@ -272,13 +388,49 @@ async function turn(env: any, body: any, userId: string) {
     }
     if (action.type === "propose_update") {
       try {
-        const proposal = await guardUpdate(env, userId, text, action, String(action.model || ""));
-        const speech = String(action.speech || `Je peux ${proposal.summary.toLowerCase()}. Confirme dans la fenêtre pour l'appliquer.`).slice(0, MAX_REPLY);
-        await callLuma(env, "/record", "POST", { role: "assistant", text: speech });
-        return { text: speech, show: true, events, pending: proposal };
+        const speech = String(action.speech || "Je regarde cette donnée avant de la modifier.").slice(0, 220);
+        events.push({ phase: "action", text: speech });
+        if (writePolicy === "read_only") {
+          action = await callLuma(env, "/continue", "POST", { user_id: userId, turn_id: action.turn_id, result: { type: "write_refused", reason: "Le mode lecture seule est activé : aucune donnée n'est modifiée." } });
+          continue;
+        }
+        const proposal = await guardUpdate(env, userId, text, action, String(action.model || ""), writePolicy);
+        if (writePolicy === "direct") {
+          const visible = "Je prépare l’enregistrement.";
+          await callLuma(env, "/record", "POST", { role: "assistant", text: visible });
+          return { text: visible, show: true, events, pending: proposal, auto_confirm: true };
+        }
+        const prompt = writePolicy === "confirm_voice" ? "Dis oui pour enregistrer cette modification, ou non pour l'annuler." : "Confirme dans la fenêtre pour l'enregistrer.";
+        const visible = prompt.slice(0, MAX_REPLY);
+        await callLuma(env, "/record", "POST", { role: "assistant", text: visible });
+        return { text: visible, show: true, events, pending: proposal };
       } catch (error) {
         const reason = error instanceof Error ? error.message : "guard_denied";
         action = await callLuma(env, "/continue", "POST", { user_id: userId, turn_id: action.turn_id, result: { type: "write_refused", reason: reason === "guard_denied" ? "La vérification de sécurité a refusé cette action." : "La modification ne peut pas être vérifiée de façon indépendante." } });
+        continue;
+      }
+    }
+    if (action.type === "propose_create") {
+      try {
+        const speech = String(action.speech || "Je regarde tes données avant de les enregistrer.").slice(0, 220);
+        events.push({ phase: "action", text: speech });
+        if (writePolicy === "read_only") {
+          action = await callLuma(env, "/continue", "POST", { user_id: userId, turn_id: action.turn_id, result: { type: "write_refused", reason: "Le mode lecture seule est activé : aucune donnée n'est créée." } });
+          continue;
+        }
+        const proposal = await guardCreate(env, userId, text, action, String(action.model || ""), writePolicy);
+        if (writePolicy === "direct") {
+          const visible = "Je prépare l’enregistrement.";
+          await callLuma(env, "/record", "POST", { role: "assistant", text: visible });
+          return { text: visible, show: true, events, pending: proposal, auto_confirm: true };
+        }
+        const prompt = writePolicy === "confirm_voice" ? "Dis oui pour enregistrer, ou non pour annuler." : "Confirme dans la fenêtre pour enregistrer.";
+        const visible = prompt.slice(0, MAX_REPLY);
+        await callLuma(env, "/record", "POST", { role: "assistant", text: visible });
+        return { text: visible, show: true, events, pending: proposal };
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : "guard_denied";
+        action = await callLuma(env, "/continue", "POST", { user_id: userId, turn_id: action.turn_id, result: { type: "write_refused", reason: reason === "guard_denied" ? "La vérification de sécurité a refusé cette action." : "La création ne peut pas être vérifiée de façon indépendante." } });
         continue;
       }
     }

@@ -3,11 +3,11 @@
 ## Chemin d’une demande
 
 1. Le client authentifié envoie `POST /api/luma/turn` avec le texte reconnu ou écrit. L’audio brut ne va pas dans D1.
-2. `main-client-worker` passe à `luma-client-worker` les noms et usages des D1 accessibles, sans tables ni colonnes. Les bases globales du service de messagerie ne sont pas liées au worker client et ne sont donc pas annoncées comme accessibles.
-3. Luma choisit au plus deux bases; le worker principal renvoie uniquement les noms et usages des tables de ces bases. Luma choisit ensuite au plus deux tables, que le worker principal valide dans `src/backend/luma/catalog.ts` avant d’envoyer leurs colonnes non sensibles.
-4. Les lectures sont générées depuis des colonnes connues, des filtres paramétrés et un maximum de cinq lignes. Aucun SQL ne vient du modèle.
-5. Pour une écriture, le worker principal n’accepte que les champs listés dans `WRITE_COLUMNS`. Une seconde génération, dans le contexte `ai.luma_guard`, doit approuver la modification avec un modèle différent. La réponse contient un aperçu et expire après cinq minutes.
-6. `POST /api/luma/confirm` n’applique qu’une seule ligne après `confirm: true`; une annulation ou un refus n’écrit pas de donnée. Les suppressions ne sont pas un outil disponible.
+2. `main-client-worker` passe à `luma-client-worker` la liste complète des D1 accessibles, avec leurs noms et usages seulement. Les tables et colonnes n’arrivent qu’après sélection.
+3. Luma choisit les bases et tables nécessaires; le worker principal valide jusqu’à douze bases et douze tables par étape dans `src/backend/luma/catalog.ts`, puis envoie leurs colonnes non sensibles avec types et descriptions.
+4. Les lectures sont générées depuis des colonnes connues, des filtres paramétrés et un maximum de dix lignes. Aucun SQL ne vient du modèle.
+5. Pour une écriture, le worker principal n’accepte que les champs sûrs de `WRITE_COLUMNS`. Une seconde génération, dans le contexte `ai.luma_guard`, doit approuver la modification ou la création avec un modèle différent. La politique `read_only` refuse l’écriture, `confirm_written` affiche des boutons, `confirm_voice` attend oui/non à l’oral et `direct` lance automatiquement la confirmation après que la phrase « je regarde… » a été présentée ou dite. Chaque proposition expire après cinq minutes.
+6. `POST /api/luma/confirm` applique une seule ligne ou une création métier après `confirm: true`; une annulation, un conflit ou un refus n’écrit pas de donnée. Les suppressions ne sont pas un outil disponible.
 
 ## Stockage
 
@@ -19,7 +19,9 @@
 
 L’historique récent est limité à six messages de 1 200 caractères; la mémoire Vectorize fournit au plus trois extraits de 500 caractères. Les tours abandonnés et validations expirées sont purgés au prochain tour.
 
-Les D1 internes de Luma restent listées dans le catalogue initial. Seule `luma_messages` peut être choisie par une commande de lecture; les états d’exécution et la file de confirmation ne sont pas des outils.
+Les D1 internes de Luma restent listées dans le catalogue initial. `luma_messages` peut être lue pour la conversation; `luma_turns` et `luma_pending_actions` sont toujours masquées. Toutes les autres tables cataloguées peuvent être lues et leurs colonnes non sensibles peuvent être proposées à l’écriture si la session les possède. Les clés, secrets, jetons et tables techniques restent bloqués même en mode direct.
+
+Les créations structurées couvrent `timetable.tasks`, `repeat_tasks`, `events`, `repeat_events`, ainsi que `school_data.ed_marks`. Luma peut d’abord demander le schéma complet pour expliquer les champs; les dates, le contenu de l’évaluation, le barème et le coefficient sont conservés dans la proposition afin d’être visibles avant l’enregistrement.
 
 ## Réglages IA
 
