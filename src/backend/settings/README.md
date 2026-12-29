@@ -71,6 +71,30 @@ export async function CustomizationFunction(env, subpath, method, body, session)
 }
 ```
 
+### Workspace Preferences (`workspace.ts`)
+
+`GET/PUT/DELETE /api/settings/workspace` uses the existing `workspace_prefs` table for
+per-account JSON settings. The site navigation preference is `site.navbar.order`, an
+ordered list of internal page IDs. `workspace` and `all` are kept in every saved list;
+the initial order is `workspace`, `all`, `luma`. The navbar only renders IDs from its
+built-in page catalog, so a stored value cannot introduce an arbitrary URL.
+
+### Server Management (`server.ts`)
+
+The settings page runs service diagnostics and predefined update actions through
+the `UPDATER` service binding. The main worker first validates the Lumaris
+session and allows only student sessions for this feature; browser input selects
+an action ID and never supplies an updater route or Cloudflare credential.
+Secret Store diagnostics return names only, never values.
+
+**Routes**:
+
+- `GET /api/settings/server/diagnostics` — worker deployment, D1 schema, AI
+  gateway, Vectorize, and secret-store summary.
+- `POST /api/settings/server/action` — allowlisted service action (`all`,
+  `database`, `gateway`, `main`, `account`, `vocal`, `ai`, `school`, `files`,
+  `quiz`, or `automation`).
+
 ---
 
 ## 🔌 API Endpoints

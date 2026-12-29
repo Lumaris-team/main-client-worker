@@ -1518,6 +1518,11 @@ export const LUMA_DATABASES = [
             "name": "exam_templates",
             "type": "TEXT",
             "description": "Valeur « exam templates » de la ligne, utilisée pour matières, options pédagogiques et liens ÉcoleDirecte."
+          },
+          {
+            "name": "error_log",
+            "type": "TEXT",
+            "description": "Journal des erreurs de révision de la matière, avec notion, réponse donnée et attendue, gravité et dates."
           }
         ]
       },

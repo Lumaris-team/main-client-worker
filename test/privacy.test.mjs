@@ -21,6 +21,9 @@ test('only account public APIs are forwarded, with explicit browser origins',()=
   assert.equal(acceptsPublicRoute("/api/settings/credentials/ed-client-worker/ED_USERNAME","PUT"),false);
   assert.equal(acceptsPublicRoute("/api/ed/import","POST"),true);
   assert.equal(acceptsPublicRoute("/api/ed/timetable","GET"),true);
+  assert.equal(acceptsPublicRoute("/api/ed/homeworks/pending","GET"),true);
+  assert.equal(acceptsPublicRoute("/api/ed/homeworks/queue-done","POST"),true);
+  assert.equal(acceptsPublicRoute("/api/ed/homeworks/done","POST"),true);
   assert.equal(acceptsPublicRoute("/api/ed/session/full","POST"),false);
   assert.equal(acceptsPublicRoute("/api/ed/files/list/E","GET"),false);
   assert.equal(acceptsFileGrant("/api/ed/files/list/E","GET",""),false);

@@ -6,6 +6,7 @@ import { aiRun, aiTranscribe } from "../ai_client.js";
 import {
   ensureChapterColumns, normalizeFlashcards, parseCourseDays, serializeCourseDays,
 } from "../database/subjects.js";
+import { queueEdHomeworkSync } from "../database/tasks.js";
 import { aiRequestCtx, workspaceContext, searchInstances } from "./context.js";
 import { logWarn, errMsg } from "../../log.js";
 
@@ -2029,13 +2030,16 @@ async function saveLearningSession(env, body) {
   const linkedTaskId = Number(session.linked_tasks_id) || 0;
   if (linkedTaskId > 0 && env.timetable) {
     try {
-      const task = await env.timetable.prepare("SELECT task_id, title, is_done FROM tasks WHERE task_id = ?")
+      const task = await env.timetable.prepare("SELECT task_id, title, is_done, homeworks_id, additional_data FROM tasks WHERE task_id = ?")
         .bind(linkedTaskId).first();
       if (task) {
+        let edHomeworkSync = null;
         if (!task.is_done) {
           await env.timetable.prepare("UPDATE tasks SET is_done = 1 WHERE task_id = ?").bind(linkedTaskId).run();
+          edHomeworkSync = await queueEdHomeworkSync(env, task, true);
         }
-        linkedTask = { task_id: task.task_id, title: task.title || "", checked: true };
+        linkedTask = { task_id: task.task_id, title: task.title || "", checked: true,
+          ed_homework_sync: edHomeworkSync };
       }
     } catch { /* timetable binding/table unavailable — session still saves */ }
   }

@@ -346,8 +346,10 @@ grades, homework and timetable feeds in per-account D1 mirrors.
 - POST /api/ed/import accepts filtered feeds from the signed-in student.
 - GET /api/ed/grades, /averages, /new-grades, /homeworks, /timetable and
   /subjects reads the account mirrors.
-- POST /api/ed/homeworks/done updates the Lumaris mirror after the device
-  updates the homework directly on ÉcoleDirecte.
+- POST /api/ed/homeworks/done acknowledges a device write to ÉcoleDirecte.
+- POST /api/ed/homeworks/queue-done stores a desired state when the current
+  device has no direct ED session; the iPhone applies it at its next ED sync.
+- GET /api/ed/homeworks/pending reads those queued writes for that sync.
 - GET /api/ed/marks and its write methods manage Lumaris-only manual marks.
 - /api/ed/files/* is retired; file contents and operations run on the device.
 
@@ -382,7 +384,10 @@ Get Pomodoro sessions
 ```
 
 #### POST `/api/files/upload`
-Upload file to cloud storage
+Legacy multipart upload or JSON URL import. For a remote source, send `{ "relativePath": "docs/file.pdf", "url": "https://…", "size": 12345 }`; `size` is optional when the source provides a valid `Content-Length`. The MEGA worker fetches and streams the source directly. Remote files without an exact size cannot be imported because MEGA requires the size before opening an upload.
+
+#### POST `/api/files/upload-stream?path=<relative-path>`
+Upload a file as an `application/octet-stream` body with `X-File-Size` set to the exact byte count. The authenticated main client relays the request body stream to `mega-client-worker`; the 64 MiB limit is checked against the actual bytes there. This keeps multipart parsing and full-file buffer copies out of both Workers.
 
 **Request**: Multipart form data with file
 

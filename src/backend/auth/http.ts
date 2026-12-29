@@ -4,7 +4,7 @@ export const apiHeaders = {
   "Vary":"Origin",
   "Access-Control-Allow-Origin":SITE,
   "Access-Control-Allow-Methods":"GET, POST, DELETE, PUT, PATCH, OPTIONS",
-  "Access-Control-Allow-Headers":"Authorization, Content-Type, Filter, Accept, X-Request-Name",
+  "Access-Control-Allow-Headers":"Authorization, Content-Type, Filter, Accept, X-Request-Name, X-File-Size",
   "Access-Control-Expose-Headers":"Content-Disposition",
   "Cache-Control":"private, no-store",
   "X-Content-Type-Options":"nosniff",
@@ -57,14 +57,14 @@ export function acceptsPublicRoute(path, method) {
     if (method === "DELETE") return /^conversations\/[a-zA-Z0-9_-]+\/?$/.test(route);
     return method === "POST" && /^(translate|chat|(basic|ai|reasonning|reasoning|search_web|search-web|pictures|notes_remarks)(\/ask)?)\/?$/.test(route);
   }
-  if (path.startsWith("/api/files/")) return /^\/api\/files\/(?:(?:list|read|delete|content)\/.*|upload|folder|rename|grant)?$/.test(path);
+  if (path.startsWith("/api/files/")) return /^\/api\/files\/(?:(?:list|read|delete|content)\/.*|upload|upload-stream|folder|rename|grant)?$/.test(path);
   if (path.startsWith("/api/settings/credentials/")) {
     return /^\/api\/settings\/credentials\/(?:(?:mega|ai)-client-worker\/[A-Z_]+)?$/.test(path);
   }
   if (path.startsWith("/api/ed/")) {
     const route = path.slice("/api/ed/".length).replace(/\/$/, "");
-    if (method === "GET") return ["grades", "averages", "new-grades", "homeworks", "timetable", "subjects", "marks"].includes(route);
-    if (method === "POST") return ["import", "homeworks/done", "marks"].includes(route);
+    if (method === "GET") return ["grades", "averages", "new-grades", "homeworks", "homeworks/pending", "timetable", "subjects", "marks"].includes(route);
+    if (method === "POST") return ["import", "homeworks/done", "homeworks/queue-done", "marks"].includes(route);
     return false;
   }
   if (path.startsWith("/api/settings/export") || path.startsWith("/api/settings/ai-models")) return method === "GET";
@@ -77,5 +77,6 @@ export function acceptsFileGrant(path:string, method:string, type:string) {
   if (method === "GET") return /^\/api\/files\/(list\/.*|content\/.+)$/.test(path);
   if (method !== "POST") return false;
   if (path === "/api/files/folder") return true;
-  return path === "/api/files/upload" && /^multipart\/form-data;/i.test(type);
+  return (path === "/api/files/upload" && /^multipart\/form-data;/i.test(type)) ||
+    (path === "/api/files/upload-stream" && /^application\/octet-stream$/i.test(type));
 }

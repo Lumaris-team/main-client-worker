@@ -121,6 +121,7 @@ const SUBJECT_EXTRA_COLUMNS = [
   ["has_converter", "INTEGER DEFAULT 0"],
   ["has_readings", "INTEGER DEFAULT 0"],
   ["exam_templates", "TEXT"],
+  ["error_log", "TEXT"],
 ];
 let subjectColumnsReady = false;
 
@@ -394,6 +395,82 @@ export async function SubjectsFunction(env, subpath, method, body) {
         .bind(...keys.map((k) => clean[k]), Number(body?.subject_id)).run();
       const row = await db.prepare(`SELECT ${await publicColumns()} FROM subjects WHERE subject_id = ?`).bind(Number(body.subject_id)).first();
       return { updated: true, subject: row };
+    }
+
+    case "add-subject-error": {
+      if (method !== "POST") throw new Error("Method not allowed");
+      const subjectId = Number(body?.subject_id);
+      if (!Number.isSafeInteger(subjectId) || subjectId <= 0) throw new Error("subject_id is invalid");
+      const subject = await db.prepare("SELECT subject_id, error_log FROM subjects WHERE subject_id = ?")
+        .bind(subjectId).first();
+      if (!subject) throw new Error("Subject not found");
+      const input = body?.error && typeof body.error === "object" && !Array.isArray(body.error) ? body.error : {};
+      const text = (value, max) => String(value ?? "").trim().slice(0, max);
+      const notion = text(input.notion, 240);
+      const question = text(input.question, 2400);
+      if (!notion) throw new Error("La notion est requise");
+      if (!question) throw new Error("La description de l’erreur est requise");
+      const date = validCourseDay(input.date) || todayCourseDay();
+      const degree = ["legere", "moyenne", "forte"].includes(String(input.degree)) ? String(input.degree) : "moyenne";
+      const lessonId = input.lesson_id === undefined || input.lesson_id === null || input.lesson_id === ""
+        ? 0 : Number(input.lesson_id);
+      if (!Number.isSafeInteger(lessonId) || lessonId < 0) throw new Error("lesson_id is invalid");
+      let lessonName = "";
+      if (lessonId > 0) {
+        const chapter = await db.prepare("SELECT lesson_id, lesson_name FROM chapters WHERE lesson_id = ? AND subject_id = ?")
+          .bind(lessonId, subjectId).first();
+        if (!chapter) throw new Error("Le chapitre choisi n’appartient pas à cette matière");
+        lessonName = String(chapter.lesson_name || "").slice(0, 240);
+      }
+
+      let previous: Record<string, any> = {};
+      try {
+        const parsed = typeof subject.error_log === "string" ? JSON.parse(subject.error_log || "{}") : subject.error_log;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) previous = parsed;
+      } catch { /* start a clean log when the stored JSON is malformed */ }
+      const errors = Array.isArray(previous.errors) ? previous.errors : [];
+      const entry = {
+        id: crypto.randomUUID(),
+        notion,
+        question,
+        given: text(input.given, 2400),
+        expected: text(input.expected, 2400),
+        feedback: text(input.feedback, 2400),
+        degree,
+        difficulty: Number(input.difficulty) >= 1 && Number(input.difficulty) <= 5 ? Math.round(Number(input.difficulty)) : null,
+        lesson_id: lessonId || null,
+        lesson_name: lessonName,
+        source: "manual",
+        method: text(input.method, 120),
+        date,
+        last_seen: date,
+        count: Math.max(1, Math.min(100, Math.round(Number(input.count) || 1))),
+      };
+      const next = { errors: [...errors, entry].slice(-150), updated_at: new Date().toISOString() };
+      await db.prepare("UPDATE subjects SET error_log = ? WHERE subject_id = ?")
+        .bind(JSON.stringify(next), subjectId).run();
+      return { added: entry, errors: next.errors };
+    }
+
+    case "delete-subject-error": {
+      if (method !== "POST") throw new Error("Method not allowed");
+      const subjectId = Number(body?.subject_id);
+      const errorId = String(body?.error_id || "").slice(0, 128);
+      if (!Number.isSafeInteger(subjectId) || subjectId <= 0 || !errorId) throw new Error("Subject or error id is invalid");
+      const subject = await db.prepare("SELECT subject_id, error_log FROM subjects WHERE subject_id = ?")
+        .bind(subjectId).first();
+      if (!subject) throw new Error("Subject not found");
+      let previous: Record<string, any> = {};
+      try {
+        const parsed = typeof subject.error_log === "string" ? JSON.parse(subject.error_log || "{}") : subject.error_log;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) previous = parsed;
+      } catch { /* malformed logs can still be cleared by a later valid write */ }
+      const errors = Array.isArray(previous.errors) ? previous.errors : [];
+      const nextErrors = errors.filter((entry) => String(entry?.id || "") !== errorId);
+      if (nextErrors.length === errors.length) throw new Error("Error entry not found");
+      await db.prepare("UPDATE subjects SET error_log = ? WHERE subject_id = ?")
+        .bind(JSON.stringify({ errors: nextErrors, updated_at: new Date().toISOString() }), subjectId).run();
+      return { deleted: true, errors: nextErrors };
     }
 
     case "delete-subject": {

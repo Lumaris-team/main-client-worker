@@ -83,3 +83,27 @@ export async function megaFilesProxy(env, subPath, method, body, headers) {
   }
   return data;
 }
+
+// Relay a raw file stream to mega-client-worker. This avoids reading the
+// multipart payload into memory in main-client-worker and avoids FormData
+// parsing/copying in mega-client-worker before MEGA's own chunked upload.
+export async function megaFileUploadStream(env, relativePath, body, size) {
+  if (!env.MEGA_CLIENT) throw new Error("MEGA_CLIENT service binding is not configured");
+  const url = new URL("https://mega.internal/upload-stream");
+  url.searchParams.set("path", String(relativePath || ""));
+  const res = await env.MEGA_CLIENT.fetch(new Request(url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/octet-stream",
+      "X-File-Size": String(size),
+    },
+    body,
+  }));
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data?.success === false) {
+    const error = new Error(data?.error || `MEGA worker error (${res.status})`) as Error & { status?: number };
+    if ([400, 404, 413, 415].includes(res.status)) error.status = res.status;
+    throw error;
+  }
+  return data;
+}

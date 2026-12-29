@@ -9,6 +9,15 @@
 // DELETE /api/settings/workspace        → body { setting } removes the override
 
 const SETTING_RE = /^[a-z0-9_.:-]{1,80}$/i;
+const NAVBAR_ORDER_SETTING = "site.navbar.order";
+const NAVBAR_ITEMS = new Set(["workspace", "all", "home", "luma", "ai", "files", "tools", "websites"]);
+
+function normalizedNavbarOrder(value) {
+  if (!Array.isArray(value) || value.length > NAVBAR_ITEMS.size) return null;
+  const order = [...new Set(value.filter((id) => typeof id === "string" && NAVBAR_ITEMS.has(id)))];
+  for (const required of ["workspace", "all"]) if (!order.includes(required)) order.push(required);
+  return order;
+}
 
 export async function WorkspaceFunction(env, method, body, sessionPayload) {
   const userId = sessionPayload?.sub ?? sessionPayload?.email ?? "anonymous";
@@ -53,8 +62,13 @@ export async function WorkspaceFunction(env, method, body, sessionPayload) {
     const saved = [];
     for (const e of entries) {
       if (!SETTING_RE.test(e.setting)) continue;
-      const valueJson = e.value === undefined ? null : JSON.stringify(e.value);
-      const defJson = e.default_value === undefined ? null : JSON.stringify(e.default_value);
+      const value = e.setting === NAVBAR_ORDER_SETTING ? normalizedNavbarOrder(e.value) : e.value;
+      const defaultValue = e.setting === NAVBAR_ORDER_SETTING
+        ? normalizedNavbarOrder(e.default_value ?? ["workspace", "all", "luma"])
+        : e.default_value;
+      if (e.setting === NAVBAR_ORDER_SETTING && !value) return { error: "invalid_navbar_order" };
+      const valueJson = value === undefined ? null : JSON.stringify(value);
+      const defJson = defaultValue === undefined ? null : JSON.stringify(defaultValue);
       const active = e.active === undefined ? "1" : (e.active ? "1" : "0");
       await db.prepare(
         `INSERT INTO workspace_prefs (user_id, setting, default_value, value, active, updated_at)

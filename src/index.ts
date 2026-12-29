@@ -14,7 +14,7 @@ import { Auth } from "./backend/auth/index.js";
 import { verifySessionToken } from "./backend/auth/session.js";
 import { Pomodoro } from "./backend/database/pomodoro.js";
 import { WebsitesFunction } from "./backend/database/websites.js";
-import { megaFilesProxy } from "./backend/mega_client.js";
+import { megaFilesProxy, megaFileUploadStream } from "./backend/mega_client.js";
 import { StorageFunction, registerFile, removeFileByPath, renameFileRow } from "./backend/storage/index.js";
 import { TasksFunction } from "./backend/database/tasks.js";
 import { EdMarksFunction } from "./backend/database/ed_marks.js";
@@ -31,6 +31,7 @@ import { CustomizationFunction } from "./backend/settings/customization.js";
 import { CredentialsFunction } from "./backend/settings/credentials.js";
 import { WorkspaceFunction } from "./backend/settings/workspace.js";
 import { AccountFunction } from "./backend/settings/account.js";
+import { ServerSettingsFunction, canManageServer } from "./backend/settings/server.js";
   
 import { acceptsFileGrant, acceptTransport, acceptsPublicRoute, apiHeaders, readBody } from "./backend/auth/http.js";
 import { logInfo, logWarn, logError, errMsg, job } from "./log.js";
@@ -39,7 +40,7 @@ import { logInfo, logWarn, logError, errMsg, job } from "./log.js";
 // files.id = MEGA node ID — the value referenced by attachments_id.
 async function syncFilesTable(env, sub, method, body, resp) {
   try {
-    if (method === "POST" && sub === "upload" && resp?.nodeId) {
+    if (method === "POST" && ["upload", "upload-stream"].includes(sub) && resp?.nodeId) {
       const relativePath = body instanceof FormData ? body.get("relativePath") : body?.relativePath;
       if (relativePath) {
         await registerFile(env, {
@@ -129,8 +130,27 @@ async function handle(request, env, ctx) {
           });
         }
       }
+      const rawUpload = method === "POST" && url.pathname === "/api/files/upload-stream";
+      let rawUploadSize = 0;
       let body;
-      try { body = await readBody(request,url.pathname); }
+      try {
+        if (rawUpload) {
+          const contentType = (headers.get("content-type") || "").toLowerCase();
+          const rawSize = headers.get("x-file-size");
+          rawUploadSize = rawSize === null ? NaN : Number(rawSize);
+          const relativePath = url.searchParams.get("path") || "";
+          if (contentType !== "application/octet-stream" || !relativePath || relativePath.length > 1024 ||
+              !request.body || !Number.isSafeInteger(rawUploadSize) || rawUploadSize < 0) {
+            return failure(400, "invalid_upload");
+          }
+          if (rawUploadSize > 64 * 1024 * 1024) return failure(413, "too_large");
+          const contentLength = headers.get("content-length");
+          if (contentLength && Number(contentLength) !== rawUploadSize) return failure(400, "invalid_upload_size");
+          body = { relativePath };
+        } else {
+          body = await readBody(request,url.pathname);
+        }
+      }
       catch (e) { return e instanceof RangeError ? failure(413,"too_large") : failure(400,"invalid_request"); }
       try {
         // Ecole directe paths → proxied to ed-client-worker via service binding
@@ -185,6 +205,7 @@ async function handle(request, env, ctx) {
           const edRes = await env.ED_CLIENT.fetch(new Request(`https://ed.internal/${sub}`, {
             method,
             headers: edHeaders,
+            ...(method === "POST" ? { body: JSON.stringify(body ?? {}) } : {}),
           }));
           const edData = await edRes.json().catch(() => ({}));
           if (!edRes.ok) {
@@ -205,10 +226,14 @@ async function handle(request, env, ctx) {
           }
           if (drive && sub === "upload" && !(body instanceof FormData)) return failure(400,"invalid_upload");
           try {
-            resp = await megaFilesProxy(env, sub, method, body, headers);
+            resp = rawUpload
+              ? await megaFileUploadStream(env, body.relativePath, request.body, rawUploadSize)
+              : await megaFilesProxy(env, sub, method, body, headers);
           } catch (e: any) {
             if (e?.status === 404) return failure(404, "not_found");
             if (e?.status === 400) return failure(400, "invalid_request");
+            if (e?.status === 413) return failure(413, "too_large");
+            if (e?.status === 415) return failure(415, "invalid_upload_type");
             throw e;
           }
           await syncFilesTable(env, sub, method, body, resp);
@@ -258,6 +283,11 @@ async function handle(request, env, ctx) {
           resp = await privacySettings(env,method,body);
         } else if (url.pathname === "/api/settings/stats" || url.pathname === "/api/settings/stats/") {
           resp = await StatsFunction(env);
+        } else if (url.pathname === "/api/settings/server/diagnostics" || url.pathname === "/api/settings/server/action") {
+          if (!canManageServer(session.payload)) return failure(403, "student_account_required");
+          const sub = url.pathname.slice("/api/settings/server".length);
+          const result = await ServerSettingsFunction(env, sub, method, body);
+          return Response.json({ resp: result.body }, { status: result.status, headers: corsHeaders });
         } else if (url.pathname === "/api/settings/customization" || url.pathname === "/api/settings/customization/") {
           resp = await CustomizationFunction(env, url.pathname.slice("/api/settings/customization".length), method, body, session.payload);
         } else if (url.pathname === "/api/settings/credentials" || url.pathname.startsWith("/api/settings/credentials/")) {

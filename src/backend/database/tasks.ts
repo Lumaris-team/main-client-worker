@@ -61,6 +61,7 @@ const TASK_EXTRA_COLUMNS = [
   // Repeat-only columns must exist on trash tables too, otherwise moveRow
   // drops them and a restored recurring task loses its schedule forever.
   ["frequency", "TEXT"],
+  ["periods", "TEXT"],
   ["excludes_periods", "TEXT"],
   // Repeat-only: nearest not-done occurrence + completed occurrence days.
   ["next_date", "TEXT"],
@@ -161,7 +162,41 @@ function recRule(row) {
   const rec = parseRec(row);
   const freq = rec?.freq || row?.frequency || "custom";
   const anchor = row?.remind_date ? new Date(row.remind_date) : null;
-  return { rec, freq, anchor: anchor && !isNaN(anchor.getTime()) ? anchor : null };
+  return {
+    rec,
+    freq,
+    anchor: anchor && !isNaN(anchor.getTime()) ? anchor : null,
+    includeRanges: parsePeriodRanges(row?.periods),
+    excludeRanges: parsePeriodRanges(row?.excludes_periods),
+  };
+}
+
+function parsePeriodRanges(value) {
+  let entries = value;
+  if (typeof entries === "string") {
+    try { entries = JSON.parse(entries); } catch { return []; }
+  }
+  if (!Array.isArray(entries)) return [];
+  const ranges = [];
+  for (const entry of entries) {
+    let start = "", end = "";
+    if (Array.isArray(entry)) [start, end] = entry.map(String);
+    else if (entry && typeof entry === "object") {
+      start = String(entry.start ?? entry.from ?? entry.start_date ?? "");
+      end = String(entry.end ?? entry.to ?? entry.end_date ?? "");
+    } else {
+      const match = String(entry ?? "").match(/^(\d{4}-\d{2}-\d{2})\s*(?:→|->|–|—|\.\.)\s*(\d{4}-\d{2}-\d{2})$/);
+      if (match) [, start, end] = match;
+    }
+    const valid = (day) => /^\d{4}-\d{2}-\d{2}$/.test(day) && Number.isFinite(Date.parse(`${day}T00:00:00Z`)) && new Date(`${day}T00:00:00Z`).toISOString().slice(0, 10) === day;
+    if (!valid(start) || !valid(end)) continue;
+    ranges.push(start <= end ? { start, end } : { start: end, end: start });
+  }
+  return ranges;
+}
+
+function dateInRanges(day, ranges) {
+  return ranges.some(({ start, end }) => day >= start && day <= end);
 }
 
 function ymdUTC(d: Date) { return d.toISOString().slice(0, 10); }
@@ -242,7 +277,11 @@ function isOccDay(rule, ds) {
       }
     }
   }
-  return match && !skipExcluded(rec, ds);
+  if (!match) return false;
+  const { includeRanges = [], excludeRanges = [] } = rule;
+  if (includeRanges.length && !dateInRanges(ds, includeRanges)) return false;
+  if (dateInRanges(ds, excludeRanges)) return false;
+  return !skipExcluded(rec, ds);
 }
 
 function parseDoneDates(v): Set<string> {
@@ -259,7 +298,7 @@ export function nextPendingDate(row, doneSet: Set<string>, from: string): string
   if (rule.freq === "custom" || !rule.freq) {
     if (!rule.anchor) return null;
     const ad = ymdUTC(rule.anchor);
-    return ad >= from && !doneSet.has(ad) && !skipExcluded(rule.rec, ad) ? ad : null;
+    return ad >= from && !doneSet.has(ad) && isOccDay(rule, ad) ? ad : null;
   }
   const start = new Date(`${from}T00:00:00Z`);
   const limit = new Date(start.getTime() + 366 * 5 * 86400000);
@@ -489,6 +528,8 @@ export async function TasksFunction(env, subpath, method, body, session) {
 
     case "update": {
       const table = resolveTable(body?.table || "tasks");
+      const current = await getRow(db, table, body?.task_id);
+      if (!current) throw new Error("Task not found");
       const cols = await tableColumns(db, table);
       const submittedFields = { ...(body?.fields || {}) };
       if (Object.hasOwn(submittedFields, "additional_data")) {
@@ -504,7 +545,15 @@ export async function TasksFunction(env, subpath, method, body, session) {
         await refreshRepeatState(db, table, body?.task_id, recurrenceContext);
       }
       const row = await getRow(db, table, body?.task_id);
-      return { updated: true, table, task: withEDBreakExclusions(row, table, recurrenceContext) };
+      const requestedDone = Object.hasOwn(clean, "is_done")
+        ? [true, 1, "1", "true"].includes(clean.is_done)
+        : null;
+      const wasDone = [true, 1, "1", "true"].includes(current.is_done);
+      const edHomeworkSync = requestedDone !== null && requestedDone !== wasDone
+        ? await queueEdHomeworkSync(env, row, requestedDone)
+        : null;
+      return { updated: true, table, task: withEDBreakExclusions(row, table, recurrenceContext),
+        ed_homework_sync: edHomeworkSync };
     }
 
     case "toggle": {
@@ -541,14 +590,15 @@ export async function TasksFunction(env, subpath, method, body, session) {
         const next = nextPendingDate(recurrenceRow, done, today);
         await db.prepare(`UPDATE ${table} SET done_dates = ?, next_date = ? WHERE task_id = ?`)
           .bind(JSON.stringify(sorted), next, Number(body.task_id)).run();
-        await syncEdHomework(env, row, done.has(target));
-        return { task_id: Number(body.task_id), table, date: target, done: done.has(target), done_dates: sorted, next_date: next };
+        const edHomeworkSync = await queueEdHomeworkSync(env, row, done.has(target));
+        return { task_id: Number(body.task_id), table, date: target, done: done.has(target), done_dates: sorted, next_date: next,
+          ed_homework_sync: edHomeworkSync };
       }
       const next = [true, 1, "1", "true"].includes(row.is_done) ? 0 : 1;
       await db.prepare(`UPDATE ${table} SET is_done = ? WHERE task_id = ?`)
         .bind(next, Number(body.task_id)).run();
-      await syncEdHomework(env, row, next === 1);
-      return { task_id: Number(body.task_id), table, is_done: next };
+      const edHomeworkSync = await queueEdHomeworkSync(env, row, next === 1);
+      return { task_id: Number(body.task_id), table, is_done: next, ed_homework_sync: edHomeworkSync };
     }
 
     case "delete": {
@@ -576,6 +626,7 @@ export async function TasksFunction(env, subpath, method, body, session) {
       } catch {}
       const freq = source?.frequency || adRec?.freq;
       const hasFreq = !!(freq && freq !== "custom")
+        || !!(typeof source?.periods === "string" && source.periods.trim())
         || !!(typeof source?.excludes_periods === "string" && source.excludes_periods.trim())
         || !!adRec;
       const target = hasFreq
@@ -737,27 +788,32 @@ export async function TasksFunction(env, subpath, method, body, session) {
 }
 
 // A task created from an ÉcoleDirecte homework suggestion carries
-// homeworks_id = the ED idDevoir. Toggling the task checks/unchecks the
-// devoir on ÉcoleDirecte through the ED worker — but ONLY when the user
-// opted in at link time (additional_data.ed_sync === true). Without the
-// flag the link is purely informational and nothing is written remotely.
-async function syncEdHomework(env, row, done) {
+// homeworks_id = the ED idDevoir. When the user opted in at link time, store
+// the desired completion in the durable ED queue. Only a client device can
+// contact ÉcoleDirecte; its next local attempt can acknowledge and clear it.
+export async function queueEdHomeworkSync(env, row, done) {
   const raw = row?.homeworks_id;
-  if (!raw || !env?.ED_CLIENT) return;
+  if (!raw) return null;
   let ad = null;
   try { ad = JSON.parse(row?.additional_data || "{}"); } catch { ad = null; }
-  if (!ad || ad.ed_sync !== true) return;
+  if (!ad || ad.ed_sync !== true) return null;
   const id = String(raw).trim();
-  if (!/^[1-9]\d*$/.test(id) || !Number.isSafeInteger(Number(id))) return;
+  if (!/^[1-9]\d{0,14}$/.test(id)) return null;
+  let queued = false;
   try {
-    await env.ED_CLIENT.fetch(new Request("https://ed.internal/homeworks", {
+    if (!env?.ED_CLIENT) throw new Error("ED_CLIENT service binding is not configured");
+    const response = await env.ED_CLIENT.fetch(new Request("https://ed.internal/homeworks/queue-done", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ id, done: done ? "true" : "false" }),
+      body: JSON.stringify({ id, done: !!done }),
     }));
+    const result = await response.json().catch(() => ({}));
+    queued = response.ok && result?.queued === true;
+    if (!queued) throw new Error(result?.error || `ED queue rejected (${response.status})`);
   } catch (e) {
-    logWarn("tasks.ed_sync.failed", { devoir: id, error: errMsg(e) });
+    logWarn("tasks.ed_sync.queue_failed", { devoir: id, error: errMsg(e) });
   }
+  return { id, done: !!done, queued };
 }
 
 function safeParse(v) {
