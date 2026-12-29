@@ -55,7 +55,8 @@ export function acceptsPublicRoute(path, method) {
     const route = path.slice("/api/ai/".length);
     if (method === "GET") return /^(categories|limits|quota|conversations(\/[a-zA-Z0-9_-]+)?)\/?$/.test(route);
     if (method === "DELETE") return /^conversations\/[a-zA-Z0-9_-]+\/?$/.test(route);
-    return method === "POST" && /^(translate|chat|(basic|ai|reasonning|reasoning|search_web|search-web|pictures|notes_remarks)(\/ask)?)\/?$/.test(route);
+    return method === "POST" && (/^(translate|chat|(basic|ai|reasonning|reasoning|search_web|search-web|pictures|notes_remarks)(\/ask)?)\/?$/.test(route) ||
+      /^conversations\/[a-zA-Z0-9_-]+\/truncate\/?$/.test(route));
   }
   if (path.startsWith("/api/files/")) return /^\/api\/files\/(?:(?:list|read|delete|content)\/.*|upload|upload-stream|folder|rename|grant)?$/.test(path);
   if (path.startsWith("/api/settings/credentials/")) {
