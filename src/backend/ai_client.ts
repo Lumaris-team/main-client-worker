@@ -96,6 +96,10 @@ export async function aiModels(env, provider) {
   return await aiFetch(env, `models?provider=${encodeURIComponent(provider)}`, { method: "GET" });
 }
 
+export async function aiProviders(env, subpath = "", method = "GET", body = {}, search = "") {
+  return await aiFetch(env, `providers${subpath}${search}`, { method, body });
+}
+
 // AI usage limits (settings stats page).
 export async function aiLimits(env) {
   return await aiFetch(env, "limits", { method: "GET" });

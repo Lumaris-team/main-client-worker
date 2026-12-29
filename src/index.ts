@@ -7,7 +7,7 @@ import { CheckGradesWorkflow } from "./workflows/check_grades.js";
 // ÉcoleDirecte lives in ed-client-worker and MEGA storage in
 // mega-client-worker, both reached through service bindings — this worker
 // only proxies /api/ed/* and /api/files/* requests to them.
-import { aiProxy, aiModels } from "./backend/ai_client.js";
+import { aiProxy, aiModels, aiProviders } from "./backend/ai_client.js";
 import { LumaFunction } from "./backend/luma/index.js";
 import { Cache } from "./backend/cache/index.js";
 import { Auth } from "./backend/auth/index.js";
@@ -269,6 +269,9 @@ async function handle(request, env, ctx) {
           resp = await WorkspaceFunction(env, method, body, session.payload);
         } else if (url.pathname === "/api/settings/ai-models" || url.pathname === "/api/settings/ai-models/") {
           resp = await aiModels(env, url.searchParams.get("provider") || "");
+        } else if (url.pathname === "/api/settings/ai-providers" || url.pathname.startsWith("/api/settings/ai-providers/")) {
+          const subpath = url.pathname.slice("/api/settings/ai-providers".length);
+          resp = await aiProviders(env, subpath, method, body, url.search);
         } else if (url.pathname === "/api/devices" || url.pathname === "/api/devices/") {
           resp = await DevicesFunction(env, method, body);
         } else if (url.pathname === "/api/tasks" || url.pathname === "/api/tasks/" || url.pathname.startsWith("/api/tasks/")) {

@@ -253,6 +253,21 @@ async function quizCreate(env, body: any, username: string) {
 
   const count = Math.max(3, Math.min(30, Number(body?.count) || 10));
   const timeDefault = Math.max(5, Math.min(120, Number(body?.time_per_question) || 20));
+  const commentaryInput = body?.commentary && typeof body.commentary === "object" ? body.commentary : {};
+  const commentaryScreens = commentaryInput.screens && typeof commentaryInput.screens === "object" ? commentaryInput.screens : {};
+  const commentaryMoments = commentaryInput.moments && typeof commentaryInput.moments === "object" ? commentaryInput.moments : {};
+  const commentary = {
+    enabled: commentaryInput.enabled === true,
+    style: ["normal", "funny", "teasing"].includes(commentaryInput.style) ? commentaryInput.style : "normal",
+    screens: {
+      players: commentaryScreens.players === true,
+      host: commentaryScreens.host === true,
+    },
+    moments: {
+      after_question: commentaryMoments.after_question === true,
+      final_ranking: commentaryMoments.final_ranking === true,
+    },
+  };
   const opts = {
     count,
     difficulty: body?.difficulty,
@@ -309,6 +324,7 @@ async function quizCreate(env, body: any, username: string) {
     created_at: Date.now(),
     questions,
     grader_plan: graderPlan,
+    commentary,
   };
   let registered = false;
   for (let attempt = 0; attempt < 10; attempt++) {

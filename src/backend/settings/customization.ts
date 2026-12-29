@@ -17,15 +17,27 @@ import { logWarn, errMsg } from "../../log.js";
 const SETTING_DEFAULTS = {
   theme_mode:            { light: "light", dark: "dark" },
   background_type:       { light: "gradient", dark: "gradient" },
-  gradient_style:        { light: "linear", dark: "linear" },
+  gradient_style:        { light: "linear", dark: "radial" },
   gradient_orientation:  { light: "135deg", dark: "135deg" },
-  color1:                { light: "#FFF4F8", dark: "#090D1F" },
-  color2:                { light: "#7B3FE4", dark: "#192343" },
-  color3:                { light: "#FF8FCF", dark: "#2C2052" },
-  solid_color:           { light: "#f8fafc", dark: "#08100f" },
+  color1:                { light: "#FFF4F8", dark: "#070913" },
+  color2:                { light: "#7B3FE4", dark: "#13213E" },
+  color3:                { light: "#FF8FCF", dark: "#17143A" },
+  solid_color:           { light: "#f8fafc", dark: "#070913" },
   font_family:           { light: "Inter, ui-sans-serif, system-ui, sans-serif", dark: "Inter, ui-sans-serif, system-ui, sans-serif" },
   font_weight:           { light: "500", dark: "500" },
   font_size:             { light: "16", dark: "16" },
+  widget_background_style:      { light: "lumaris", dark: "lumaris" },
+  widget_gradient_style:        { light: "radial", dark: "radial" },
+  widget_gradient_orientation:  { light: "135deg", dark: "135deg" },
+  widget_background_color1:     { light: "#070913", dark: "#070913" },
+  widget_background_color2:     { light: "#13213E", dark: "#13213E" },
+  widget_background_color3:     { light: "#17143A", dark: "#17143A" },
+  widget_solid_color:           { light: "#080912", dark: "#080912" },
+  widget_font_family:           { light: "rounded", dark: "rounded" },
+  widget_font_weight:           { light: "500", dark: "500" },
+  widget_font_scale:            { light: "regular", dark: "regular" },
+  widget_font_color_mode:       { light: "automatic", dark: "automatic" },
+  widget_font_color:            { light: "#F2F0EB", dark: "#F2F0EB" },
 };
 
 // Défaut « actif » quand l'utilisateur n'a encore aucune ligne : le thème
@@ -47,6 +59,28 @@ const LEGACY_KEYS = {
 };
 
 const SETTING_RE = /^[a-z0-9_]{1,60}$/;
+const WIDGET_ENUM_VALUES = {
+  widget_background_style: ["lumaris", "app", "gradient", "liquid_glass", "basic", "solid"],
+  widget_gradient_style: ["linear", "radial"],
+  widget_font_family: ["system", "rounded", "serif", "monospaced"],
+  widget_font_weight: ["400", "500", "600", "700", "800"],
+  widget_font_scale: ["small", "regular", "large"],
+  widget_font_color_mode: ["automatic", "lumaris", "custom"],
+};
+const WIDGET_HEX_KEYS = new Set([
+  "widget_background_color1", "widget_background_color2", "widget_background_color3",
+  "widget_solid_color", "widget_font_color",
+]);
+const WIDGET_ORIENTATIONS = new Set(["0deg", "45deg", "90deg", "135deg", "180deg", "225deg", "270deg", "315deg"]);
+
+function normalizedSettingValue(key, rawValue) {
+  const value = String(rawValue).trim();
+  const allowed = WIDGET_ENUM_VALUES[key];
+  if (allowed && !allowed.includes(value)) return null;
+  if (key === "widget_gradient_orientation" && !WIDGET_ORIENTATIONS.has(value)) return null;
+  if (WIDGET_HEX_KEYS.has(key) && !/^#[0-9a-f]{6}$/i.test(value)) return null;
+  return WIDGET_HEX_KEYS.has(key) ? value.toUpperCase() : value;
+}
 
 function normalizePath(path) {
   return path.replace(/^\/+/, "");
@@ -116,7 +150,8 @@ async function setCustomizationSettings(env, settings) {
       const key = LEGACY_KEYS[rawKey] || rawKey;
       if (!SETTING_DEFAULTS[key] || !SETTING_RE.test(key)) continue;
       if (rawValue === undefined || rawValue === null) continue;
-      entries.push([key, String(rawValue)]);
+      const value = normalizedSettingValue(key, rawValue);
+      if (value !== null) entries.push([key, value]);
     }
     if (!entries.length) return { error: "no_valid_settings" };
 
