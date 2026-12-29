@@ -1,4 +1,4 @@
-import { aiRun, aiTranscribe } from "../ai_client.js";
+import { aiRun, aiTranscribe, aiProxy } from "../ai_client.js";
 import { LUMA_DATABASES, lumaTable } from "./catalog.js";
 import { TasksFunction } from "../database/tasks.js";
 import { EdMarksFunction } from "../database/ed_marks.js";
@@ -27,9 +27,69 @@ const WRITE_KEYS: Record<string, string[]> = {
   "timetable.repeat_events": ["task_id"],
   "subjects_data.chapters": ["lesson_id"],
 };
+const LUMA_CONVERSATION_RE = /^luma-[a-z0-9-]{12,150}$/i;
 
 function safeUserId(payload: any) {
   return String(payload?.sub || payload?.username || payload?.email || "").slice(0, 180);
+}
+function safeConversationId(value: unknown) {
+  const raw = String(value || "").trim();
+  return LUMA_CONVERSATION_RE.test(raw) ? raw : "";
+}
+function normalizeLumaUserText(value: unknown) {
+  const raw = String(value || "").trim();
+  if (raw.startsWith("LUMA_INTERNAL_CONTINUATION")) return "";
+  const marker = "NOUVEAU TOUR VOCAL:";
+  const index = raw.lastIndexOf(marker);
+  return (index >= 0 ? raw.slice(index + marker.length) : raw).trim().slice(0, 5000);
+}
+function normalizeLumaAssistantText(value: unknown) {
+  const raw = String(value || "").trim();
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw.replace(/^```json\s*/i, "").replace(/\s*```$/, ""));
+    if (!parsed || typeof parsed !== "object") return raw.slice(0, MAX_REPLY);
+    if (parsed.type === "answer") {
+      if (parsed.show === false) return null;
+      return String(parsed.text || "").trim().slice(0, MAX_REPLY) || null;
+    }
+    // Tool phases are short spoken progress messages. Keeping them makes a
+    // reopened conversation understandable while hiding the protocol JSON.
+    if (parsed.speech) return String(parsed.speech).trim().slice(0, 220) || null;
+    return null;
+  } catch {
+    return raw.slice(0, MAX_REPLY);
+  }
+}
+async function lumaConversations(env: any, userId: string) {
+  const result = await aiProxy(env, "conversations", "GET", undefined, undefined,
+    `?limit=100&offset=0&user_id=${encodeURIComponent(userId)}`);
+  const conversations = (Array.isArray(result?.conversations) ? result.conversations : [])
+    .filter((item: any) => safeConversationId(item?.id))
+    .sort((a: any, b: any) => new Date(b?.lastMessageAt || b?.lastPromptDate || 0).getTime() - new Date(a?.lastMessageAt || a?.lastPromptDate || 0).getTime())
+    .slice(0, 10)
+    .map((item: any) => ({
+      id: safeConversationId(item.id),
+      name: String(item.name || "Luma").slice(0, 100),
+      lastMessageAt: item.lastMessageAt || item.lastPromptDate || null,
+      messageCount: Number(item.messageCount || 0),
+    }));
+  return { conversations, hasMore: false };
+}
+async function lumaConversation(env: any, userId: string, conversationId: string) {
+  const id = safeConversationId(conversationId);
+  if (!id) throw new Error("invalid_conversation_id");
+  const result = await aiProxy(env, `conversations/${encodeURIComponent(id)}`, "GET", undefined, undefined,
+    `?limit=200&offset=0&user_id=${encodeURIComponent(userId)}`);
+  const messages: any[] = [];
+  for (const item of (Array.isArray(result?.messages) ? result.messages : [])) {
+    const role = item?.role === "user" ? "user" : item?.role === "assistant" ? "assistant" : "";
+    if (!role) continue;
+    const text = role === "user" ? normalizeLumaUserText(item?.content) : normalizeLumaAssistantText(item?.content);
+    if (!text) continue;
+    messages.push({ role, text, created_at: item?.timestamp || null, show: true });
+  }
+  return { conversation_id: id, messages };
 }
 function normalizedWritePolicy(value: unknown) {
   const policy = String(value || "confirm_written");
@@ -356,14 +416,18 @@ async function turn(env: any, body: any, userId: string) {
   if (!env.luma_data?.prepare) throw new Error("luma_database_unavailable");
   const writePolicy = normalizedWritePolicy(body?.write_policy);
   const initiative = normalizedInitiative(body?.initiative);
-  let action = await callLuma(env, "/turn", "POST", { user_id: userId, text, catalog: databaseCatalog(), write_policy: writePolicy, initiative });
+  let conversationId = safeConversationId(body?.conversation_id);
+  let conversationName = String(body?.conversation_name || "Luma").slice(0, 100);
+  let action = await callLuma(env, "/turn", "POST", { user_id: userId, text, catalog: databaseCatalog(), write_policy: writePolicy, initiative, conversation_id: conversationId, conversation_name: conversationName });
+  conversationId = safeConversationId(action?.conversation_id) || conversationId;
+  conversationName = String(action?.conversation_name || conversationName).slice(0, 100);
   const events: any[] = [];
   let selected: any[] = [];
   let allowedDatabases = new Set<string>();
   for (let count = 0; count < 5; count++) {
     if (action.type === "inspect_databases") {
       const databases = selectedDatabaseCatalog(action);
-      if (!databases.length) return { text: "Je ne trouve pas les espaces de données nécessaires. Peux-tu préciser ce que tu veux consulter ?", show: true, events };
+      if (!databases.length) return { text: "Je ne trouve pas les espaces de données nécessaires. Peux-tu préciser ce que tu veux consulter ?", show: true, events, conversation_id: conversationId, conversation_name: conversationName };
       allowedDatabases = new Set(databases.map(item => item.database));
       if (action.speech) events.push({ phase: "analyse", text: String(action.speech).slice(0, 220) });
       action = await callLuma(env, "/continue", "POST", {
@@ -371,19 +435,25 @@ async function turn(env: any, body: any, userId: string) {
         turn_id: action.turn_id,
         result: { type: "tables", databases },
       });
+      conversationId = safeConversationId(action?.conversation_id) || conversationId;
+      conversationName = String(action?.conversation_name || conversationName).slice(0, 100);
       continue;
     }
     if (action.type === "inspect") {
       selected = selectedSchemas(action, allowedDatabases);
-      if (!selected.length) return { text: "Je ne trouve pas les tables nécessaires. Peux-tu préciser ce que tu veux consulter ?", show: true, events };
+      if (!selected.length) return { text: "Je ne trouve pas les tables nécessaires. Peux-tu préciser ce que tu veux consulter ?", show: true, events, conversation_id: conversationId, conversation_name: conversationName };
       if (action.speech) events.push({ phase: "analyse", text: String(action.speech).slice(0, 220) });
       action = await callLuma(env, "/continue", "POST", { user_id: userId, turn_id: action.turn_id, result: { type: "schemas", tables: selected } });
+      conversationId = safeConversationId(action?.conversation_id) || conversationId;
+      conversationName = String(action?.conversation_name || conversationName).slice(0, 100);
       continue;
     }
     if (action.type === "read") {
       if (action.speech) events.push({ phase: "lecture", text: String(action.speech).slice(0, 220) });
       const rows = await readRows(env, action, selected);
       action = await callLuma(env, "/continue", "POST", { user_id: userId, turn_id: action.turn_id, result: { type: "rows", database: action.database, table: action.table, rows } });
+      conversationId = safeConversationId(action?.conversation_id) || conversationId;
+      conversationName = String(action?.conversation_name || conversationName).slice(0, 100);
       continue;
     }
     if (action.type === "propose_update") {
@@ -398,12 +468,12 @@ async function turn(env: any, body: any, userId: string) {
         if (writePolicy === "direct") {
           const visible = "Je prépare l’enregistrement.";
           await callLuma(env, "/record", "POST", { role: "assistant", text: visible });
-          return { text: visible, show: true, events, pending: proposal, auto_confirm: true };
+          return { text: visible, show: true, events, pending: proposal, auto_confirm: true, conversation_id: conversationId, conversation_name: conversationName };
         }
         const prompt = writePolicy === "confirm_voice" ? "Dis oui pour enregistrer cette modification, ou non pour l'annuler." : "Confirme dans la fenêtre pour l'enregistrer.";
         const visible = prompt.slice(0, MAX_REPLY);
         await callLuma(env, "/record", "POST", { role: "assistant", text: visible });
-        return { text: visible, show: true, events, pending: proposal };
+        return { text: visible, show: true, events, pending: proposal, conversation_id: conversationId, conversation_name: conversationName };
       } catch (error) {
         const reason = error instanceof Error ? error.message : "guard_denied";
         action = await callLuma(env, "/continue", "POST", { user_id: userId, turn_id: action.turn_id, result: { type: "write_refused", reason: reason === "guard_denied" ? "La vérification de sécurité a refusé cette action." : "La modification ne peut pas être vérifiée de façon indépendante." } });
@@ -422,12 +492,12 @@ async function turn(env: any, body: any, userId: string) {
         if (writePolicy === "direct") {
           const visible = "Je prépare l’enregistrement.";
           await callLuma(env, "/record", "POST", { role: "assistant", text: visible });
-          return { text: visible, show: true, events, pending: proposal, auto_confirm: true };
+          return { text: visible, show: true, events, pending: proposal, auto_confirm: true, conversation_id: conversationId, conversation_name: conversationName };
         }
         const prompt = writePolicy === "confirm_voice" ? "Dis oui pour enregistrer, ou non pour annuler." : "Confirme dans la fenêtre pour enregistrer.";
         const visible = prompt.slice(0, MAX_REPLY);
         await callLuma(env, "/record", "POST", { role: "assistant", text: visible });
-        return { text: visible, show: true, events, pending: proposal };
+        return { text: visible, show: true, events, pending: proposal, conversation_id: conversationId, conversation_name: conversationName };
       } catch (error) {
         const reason = error instanceof Error ? error.message : "guard_denied";
         action = await callLuma(env, "/continue", "POST", { user_id: userId, turn_id: action.turn_id, result: { type: "write_refused", reason: reason === "guard_denied" ? "La vérification de sécurité a refusé cette action." : "La création ne peut pas être vérifiée de façon indépendante." } });
@@ -435,9 +505,9 @@ async function turn(env: any, body: any, userId: string) {
       }
     }
     const answer = String(action.text || "Je n'ai pas pu terminer. Peux-tu reformuler ?").slice(0, MAX_REPLY);
-    return { text: answer, show: action.show !== false, events, provider: action.provider, model: action.model };
+    return { text: answer, show: action.show !== false, events, provider: action.provider, model: action.model, conversation_id: conversationId, conversation_name: conversationName };
   }
-  return { text: "J'ai atteint la limite de vérifications pour cette demande. Reformule-la avec une seule action.", show: true, events };
+  return { text: "J'ai atteint la limite de vérifications pour cette demande. Reformule-la avec une seule action.", show: true, events, conversation_id: conversationId, conversation_name: conversationName };
 }
 
 export async function LumaFunction(env: any, path: string, method: string, body: any, payload: any) {
@@ -445,12 +515,25 @@ export async function LumaFunction(env: any, path: string, method: string, body:
   if (!userId || payload?.role !== "student") return jsonResponse({ error: "forbidden" }, 403);
   try {
     if (path === "turn" && method === "POST") return jsonResponse(await turn(env, body, userId));
+    if (path === "conversations" && method === "GET") return jsonResponse(await lumaConversations(env, userId));
+    if (path.startsWith("conversations/") && method === "GET") {
+      return jsonResponse(await lumaConversation(env, userId, path.slice("conversations/".length)));
+    }
     if (path === "confirm" && method === "POST") {
       const result = await commitPending(env, userId, body);
       return jsonResponse({ ...result, show: false, text: result.confirmed ? "C’est fait, la modification est enregistrée." : "D’accord, je n’ai rien changé." });
     }
     if (path === "history" && method === "GET") return jsonResponse(await callLuma(env, `/history?user_id=${encodeURIComponent(userId)}`, "GET"));
-    if (path === "reset" && method === "POST") return jsonResponse(await callLuma(env, "/reset", "POST", { user_id: userId }));
+    if (path === "reset" && method === "POST") {
+      const conversationId = safeConversationId(body?.conversation_id);
+      if (conversationId) {
+        try {
+          const owned = await lumaConversation(env, userId, conversationId);
+          if (owned.messages.length) await aiProxy(env, `conversations/${encodeURIComponent(conversationId)}`, "DELETE", undefined, undefined);
+        } catch { /* D1 reset remains authoritative. */ }
+      }
+      return jsonResponse(await callLuma(env, "/reset", "POST", { user_id: userId }));
+    }
     if (path === "transcribe" && method === "POST") {
       const audio = typeof body?.audio === "string" ? body.audio : "";
       if (!audio || audio.length > 15 * 1024 * 1024) return jsonResponse({ error: "invalid_audio" }, 413);
