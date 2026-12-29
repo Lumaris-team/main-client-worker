@@ -1,4 +1,5 @@
 const UPDATE_ACTIONS: Record<string, string> = {
+  updater: "/workers/update-client-account",
   all: "/api/internal/all",
   database: "/storage",
   gateway: "/gateway",
