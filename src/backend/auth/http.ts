@@ -9,6 +9,8 @@ export const apiHeaders = {
   "Cache-Control":"private, no-store",
   "X-Content-Type-Options":"nosniff",
   "Referrer-Policy":"no-referrer",
+  "X-Frame-Options":"DENY",
+  "Cross-Origin-Resource-Policy":"same-origin",
   "Content-Security-Policy":"default-src 'none'; frame-ancestors 'none'; sandbox",
   "Strict-Transport-Security":"max-age=31536000"
 };

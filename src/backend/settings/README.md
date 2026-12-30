@@ -60,7 +60,7 @@ export async function CustomizationFunction(env, subpath, method, body, session)
 ```javascript
 {
   background_type: String,          // "gradient" or "solid"
-  background_gradient_style: String, // "linear" or "radial"
+  background_gradient_style: String, // "linear", "radial" or "diffuse"
   background_gradient_orientation: String, // CSS angle
   background_color_1: String,       // Primary color
   background_color_2: String,       // Secondary color

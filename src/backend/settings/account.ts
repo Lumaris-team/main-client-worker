@@ -67,7 +67,23 @@ async function mirrorFirstNameToStore(env, firstName) {
   }).catch(() => null);
 }
 
-async function verifyCurrentPassword(env, ip, password) {
+const COMMON_PASSWORDS = new Set([
+  "password", "password1", "password123", "motdepasse", "motdepasse1", "motdepasse123",
+  "azertyuiop", "azerty123", "qwertyuiop", "qwerty123", "iloveyou", "jetaime123",
+  "12345678", "123456789", "1234567890", "87654321", "11223344", "abcd1234",
+  "lumaris1", "lumaris123", "ecoledirecte", "bonjour123", "admin123", "welcome1",
+]);
+
+// Refuse the first guesses of an attacker: common, repeated or derived from
+// the username. Length matters more than imposed symbols.
+function isWeakPassword(password, username) {
+  const value = password.trim().toLowerCase();
+  const name = String(username || "").toLowerCase();
+  return COMMON_PASSWORDS.has(value) || new Set(value).size < 4 ||
+    (name.length >= 3 && value.replace(/[\d\W_]+$/, "") === name);
+}
+
+async function verifyCurrentPassword(env, ip, password, role = "student") {
   if (!env.AUTH_CLIENT_WORKER) return { ok: false, error: "auth_binding_missing" };
   const res = await env.AUTH_CLIENT_WORKER.fetch("https://authentication-client-worker/api/password/verify", {
     method: "POST",
@@ -76,7 +92,7 @@ async function verifyCurrentPassword(env, ip, password) {
       "CF-Connecting-IP": ip,
       "X-Lumaris-Client-IP": ip,
     },
-    body: JSON.stringify({ password }),
+    body: JSON.stringify({ password, role }),
   });
   if (res.status === 403) return { ok: false, error: "wrong_password" };
   if (res.status === 429) return { ok: false, error: "too_many_attempts" };
@@ -84,15 +100,26 @@ async function verifyCurrentPassword(env, ip, password) {
   return { ok: true };
 }
 
-async function changeStudentPassword(env, ip, body) {
+// Both roles share one username, so equal passwords would open the student
+// space to a parent login. Returns an error code, or null when distinct.
+async function passwordConflict(env, ip, next, otherRole) {
+  const check = await verifyCurrentPassword(env, ip, next, otherRole);
+  if (check.ok) return "password_shared";
+  return check.error === "wrong_password" ? null : check.error;
+}
+
+async function changeStudentPassword(env, ip, body, username) {
   const current = typeof body?.current === "string" ? body.current : "";
   const next = typeof body?.next === "string" ? body.next : "";
   if (!current) return { error: "missing_current_password" };
   if (next.length < PASSWORD_MIN || next.length > PASSWORD_MAX) return { error: "invalid_new_password" };
   if (next === current) return { error: "same_password" };
+  if (isWeakPassword(next, username)) return { error: "weak_password" };
 
   const verified = await verifyCurrentPassword(env, ip, current);
   if (!verified.ok) return { error: verified.error };
+  const conflict = await passwordConflict(env, ip, next, "parent");
+  if (conflict) return { error: conflict };
 
   if (!env.UPDATER) return { error: "updater_binding_missing" };
   const res = await env.UPDATER.fetch("https://updater.internal/credentials/store/MAIN_PASSWORD", {
@@ -166,7 +193,7 @@ export async function AccountFunction(env, sub, method, body, sessionPayload, ip
   }
 
   if (method === "POST" && path === "/password") {
-    return changeStudentPassword(env, ip, body);
+    return changeStudentPassword(env, ip, body, userId);
   }
 
   // Mot de passe parent : contrairement au mot de passe étudiant, aucun
@@ -175,14 +202,20 @@ export async function AccountFunction(env, sub, method, body, sessionPayload, ip
   if (method === "POST" && path === "/parents-password") {
     const next = typeof body?.next === "string" ? body.next : "";
     if (next.length < PASSWORD_MIN || next.length > PASSWORD_MAX) return { error: "invalid_new_password" };
+    if (isWeakPassword(next, userId)) return { error: "weak_password" };
     if (!env.UPDATER) return { error: "updater_binding_missing" };
+    const conflict = await passwordConflict(env, ip, next, "student");
+    if (conflict) return { error: conflict };
     const res = await env.UPDATER.fetch("https://updater.internal/credentials/store/PARENTS_PASSWORD", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ value: next }),
     });
     if (!res.ok) return { error: "update_failed" };
-    return { changed: true };
+    const reset = await env.AUTH_CLIENT_WORKER.fetch("https://authentication-client-worker/api/session/reset-role", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ role: "parent" }),
+    }).catch(() => null);
+    return reset?.ok ? { changed: true } : { changed: true, revocationPending: true };
   }
 
   // Historique des connexions : relaye à authentication-client-worker via

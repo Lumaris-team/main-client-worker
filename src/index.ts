@@ -267,7 +267,8 @@ async function handle(request, env, ctx) {
           // AI lives in ai-client-worker via the AI_CLIENT service binding.
           // userId permet au worker IA de charger les préférences par
           // utilisateur (ex. priorité des modèles pour les titres).
-          if (method === "POST" && body && typeof body === "object" && !Array.isArray(body) && body.userId == null) {
+          // Toujours issu de la session, jamais de la requête.
+          if (method === "POST" && body && typeof body === "object" && !Array.isArray(body)) {
             body.userId = session.payload?.sub || session.payload?.username || null;
           }
           resp = await aiProxy(env, url.pathname.slice("/api/ai/".length), method, body, headers, url.search);

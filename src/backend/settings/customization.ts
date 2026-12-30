@@ -17,21 +17,21 @@ import { logWarn, errMsg } from "../../log.js";
 const SETTING_DEFAULTS = {
   theme_mode:            { light: "light", dark: "dark" },
   background_type:       { light: "gradient", dark: "gradient" },
-  gradient_style:        { light: "linear", dark: "radial" },
+  gradient_style:        { light: "diffuse", dark: "diffuse" },
   gradient_orientation:  { light: "135deg", dark: "135deg" },
-  color1:                { light: "#FFF4F8", dark: "#070913" },
-  color2:                { light: "#FF8FCF", dark: "#17143A" },
-  color3:                { light: "#7B3FE4", dark: "#13213E" },
-  solid_color:           { light: "#f8fafc", dark: "#070913" },
+  color1:                { light: "#F4F8FF", dark: "#04070F" },
+  color2:                { light: "#B9E6FF", dark: "#0B2540" },
+  color3:                { light: "#BCC4FF", dark: "#1B4E8C" },
+  solid_color:           { light: "#F4F8FF", dark: "#04070F" },
   font_family:           { light: "Inter, ui-sans-serif, system-ui, sans-serif", dark: "Inter, ui-sans-serif, system-ui, sans-serif" },
   font_weight:           { light: "500", dark: "500" },
   font_size:             { light: "16", dark: "16" },
   widget_background_style:      { light: "lumaris", dark: "lumaris" },
-  widget_gradient_style:        { light: "radial", dark: "radial" },
+  widget_gradient_style:        { light: "diffuse", dark: "diffuse" },
   widget_gradient_orientation:  { light: "135deg", dark: "135deg" },
-  widget_background_color1:     { light: "#070913", dark: "#070913" },
-  widget_background_color2:     { light: "#17143A", dark: "#17143A" },
-  widget_background_color3:     { light: "#13213E", dark: "#13213E" },
+  widget_background_color1:     { light: "#04070F", dark: "#04070F" },
+  widget_background_color2:     { light: "#0B2540", dark: "#0B2540" },
+  widget_background_color3:     { light: "#1B4E8C", dark: "#1B4E8C" },
   widget_solid_color:           { light: "#080912", dark: "#080912" },
   widget_font_family:           { light: "rounded", dark: "rounded" },
   widget_font_weight:           { light: "500", dark: "500" },
@@ -59,9 +59,10 @@ const LEGACY_KEYS = {
 };
 
 const SETTING_RE = /^[a-z0-9_]{1,60}$/;
-const WIDGET_ENUM_VALUES = {
+const ENUM_VALUES = {
+  gradient_style: ["linear", "radial", "diffuse"],
   widget_background_style: ["lumaris", "app", "gradient", "liquid_glass", "system", "basic", "solid"],
-  widget_gradient_style: ["linear", "radial"],
+  widget_gradient_style: ["linear", "radial", "diffuse"],
   widget_font_family: ["system", "rounded", "serif", "monospaced"],
   widget_font_weight: ["400", "500", "600", "700", "800"],
   widget_font_scale: ["small", "regular", "large"],
@@ -75,7 +76,7 @@ const WIDGET_ORIENTATIONS = new Set(["0deg", "45deg", "90deg", "135deg", "180deg
 
 function normalizedSettingValue(key, rawValue) {
   const value = String(rawValue).trim();
-  const allowed = WIDGET_ENUM_VALUES[key];
+  const allowed = ENUM_VALUES[key];
   if (allowed && !allowed.includes(value)) return null;
   if (key === "widget_gradient_orientation" && !WIDGET_ORIENTATIONS.has(value)) return null;
   if (WIDGET_HEX_KEYS.has(key) && !/^#[0-9a-f]{6}$/i.test(value)) return null;

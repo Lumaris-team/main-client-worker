@@ -26,6 +26,20 @@ test("server updates use fixed updater paths and never forward the session token
   assert.equal(calls.length, 1);
 });
 
+test("the public database action reaches the updater storage reconciliation route", async () => {
+  const calls = [];
+  const env = { UPDATER: { async fetch(request) {
+    calls.push(request);
+    return Response.json({ rows_updated: ["customization: 2 (ensure_rows defaults)"] });
+  } } };
+  const result = await ServerSettingsFunction(env, "/action", "POST", { action: "database" });
+  assert.equal(result.status, 200);
+  assert.equal(new URL(calls[0].url).origin, "https://update-client-account");
+  assert.equal(new URL(calls[0].url).pathname, "/storage");
+  assert.equal(calls[0].method, "POST");
+  assert.deepEqual(result.body.result.rows_updated, ["customization: 2 (ensure_rows defaults)"]);
+});
+
 test("diagnostics keep deployment metadata private and expose no secret values", async () => {
   const env = { UPDATER: { async fetch(request) {
     const path = new URL(request.url).pathname;
