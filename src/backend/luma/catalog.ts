@@ -587,6 +587,11 @@ export const LUMA_DATABASES = [
             "description": "Indique si l’élément est terminé."
           },
           {
+            "name": "allow_luma_to_do_it",
+            "type": "INTEGER",
+            "description": "Autorise Luma à exécuter l’action de cette tâche (1=oui, 0=non); ce champ est distinct de is_done et vaut 0 par défaut."
+          },
+          {
             "name": "parenttasks_id",
             "type": "INT",
             "description": "Tâches parentes."
@@ -799,6 +804,11 @@ export const LUMA_DATABASES = [
             "name": "is_done",
             "type": "BOOLEAN",
             "description": "Indique si l’élément est terminé."
+          },
+          {
+            "name": "allow_luma_to_do_it",
+            "type": "INTEGER",
+            "description": "Autorise Luma à exécuter l’action de cette tâche (1=oui, 0=non); ce champ est distinct de is_done et vaut 0 par défaut."
           },
           {
             "name": "parenttasks_id",
@@ -1163,6 +1173,11 @@ export const LUMA_DATABASES = [
             "name": "is_done",
             "type": "BOOLEAN",
             "description": "Indique si l’élément est terminé."
+          },
+          {
+            "name": "allow_luma_to_do_it",
+            "type": "INTEGER",
+            "description": "Autorise Luma à exécuter l’action de cette tâche (1=oui, 0=non); ce champ est distinct de is_done et vaut 0 par défaut."
           },
           {
             "name": "parenttasks_id",

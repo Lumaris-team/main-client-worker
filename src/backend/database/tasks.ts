@@ -42,6 +42,7 @@ const CREATE_DEFAULTS = {
   is_done: 0,
   remind: 0,
   is_homework: 0,
+  allow_luma_to_do_it: 0,
   push_tasks: 0,
   frequency: "custom",
   validated: 1,
@@ -78,6 +79,7 @@ const TASK_EXTRA_COLUMNS = [
   // NULL/1 = normal task. See ed-client-worker sync.ts.
   ["validated", "INTEGER"],
 ];
+const LUMA_PERMISSION_TABLES = new Set(["tasks", "repeat_tasks", "trash_tasks"]);
 // Trash-only column — when the row entered the bin. Drives the 30-day
 // auto-purge in crons-client-worker. Never present on live tables.
 const TRASH_TABLES = new Set(["trash_tasks", "trash_events"]);
@@ -89,7 +91,10 @@ async function ensureTaskColumns(db) {
     try {
       const { results } = await db.prepare(`PRAGMA table_info(${table})`).all();
       const existing = new Set((results || []).map((r) => r.name));
-      for (const [name, decl] of TASK_EXTRA_COLUMNS) {
+      const extraColumns = LUMA_PERMISSION_TABLES.has(table)
+        ? [...TASK_EXTRA_COLUMNS, ["allow_luma_to_do_it", "INTEGER NOT NULL DEFAULT 0"]]
+        : TASK_EXTRA_COLUMNS;
+      for (const [name, decl] of extraColumns) {
         if (!existing.has(name)) {
           await db.prepare(`ALTER TABLE ${table} ADD COLUMN ${name} ${decl}`).run();
         }
@@ -126,6 +131,14 @@ function resolveTable(name) {
   const table = TABLES[key] || (Object.values(TABLES).includes(key) ? key : null);
   if (!table) throw new Error(`Unknown tasks table: ${name}`);
   return table;
+}
+
+function normalizeLumaPermission(fields) {
+  if (!Object.hasOwn(fields, "allow_luma_to_do_it")) return;
+  const value = fields.allow_luma_to_do_it;
+  if ([true, 1, "1", "true"].includes(value)) fields.allow_luma_to_do_it = 1;
+  else if ([false, 0, "0", "false", null, ""].includes(value)) fields.allow_luma_to_do_it = 0;
+  else throw new Error("Invalid Luma task permission");
 }
 
 function pickFields(row, columns): any {
@@ -512,6 +525,7 @@ export async function TasksFunction(env, subpath, method, body, session) {
       const fields = { ...(body?.fields || body || {}) };
       delete fields.table;
       fields.task_id = id;
+      if (LUMA_PERMISSION_TABLES.has(table)) normalizeLumaPermission(fields);
       if (Object.hasOwn(fields, "additional_data")) fields.additional_data = stripEDBreakDates(fields.additional_data);
       const cols = await tableColumns(db, table);
       for (const [k, v] of Object.entries(CREATE_DEFAULTS)) {
@@ -532,6 +546,7 @@ export async function TasksFunction(env, subpath, method, body, session) {
       if (!current) throw new Error("Task not found");
       const cols = await tableColumns(db, table);
       const submittedFields = { ...(body?.fields || {}) };
+      if (LUMA_PERMISSION_TABLES.has(table)) normalizeLumaPermission(submittedFields);
       if (Object.hasOwn(submittedFields, "additional_data")) {
         submittedFields.additional_data = stripEDBreakDates(submittedFields.additional_data);
       }
