@@ -1,4 +1,4 @@
-import { aiRun, aiTranscribe, aiProxy } from "../ai_client.js";
+import { aiRun, aiProxy } from "../ai_client.js";
 import { LUMA_DATABASES, lumaTable } from "./catalog.js";
 import { TasksFunction } from "../database/tasks.js";
 import { EdMarksFunction } from "../database/ed_marks.js";
@@ -116,17 +116,19 @@ function writableColumns(database: string, table: string) {
   // scalar columns; the independent guard still approves every write.
   return new Set(meta.columns.filter(column => !SENSITIVE_COLUMN.test(column.name) && !IMMUTABLE_COLUMN.test(column.name)).map(column => column.name));
 }
-function databaseCatalog() {
-  return LUMA_DATABASES.map(db => ({ database: db.name, description: db.description }));
+function databaseCatalog(allowedNames: Set<string> | null = null) {
+  return LUMA_DATABASES
+    .filter(db => !allowedNames || allowedNames.has(db.name))
+    .map(db => ({ database: db.name, description: db.description }));
 }
-function selectedDatabaseCatalog(action: any) {
+function selectedDatabaseCatalog(action: any, allowedNames: Set<string> | null = null) {
   const requested = Array.isArray(action?.databases) ? action.databases.slice(0, 12) : [];
   const selected: any[] = [];
   const seen = new Set<string>();
   for (const raw of requested) {
     const name = String(raw || "");
     const db = LUMA_DATABASES.find(item => item.name === name);
-    if (!db || seen.has(name)) continue;
+    if (!db || (allowedNames && !allowedNames.has(name)) || seen.has(name)) continue;
     selected.push({
       database: db.name,
       description: db.description,
@@ -552,11 +554,78 @@ async function turn(env: any, body: any, userId: string) {
   return { text: "J'ai atteint la limite de vérifications pour cette demande. Reformule-la avec une seule action.", show: true, events, conversation_id: conversationId, conversation_name: conversationName };
 }
 
+// Parent Luma has no conversation ID, no persisted turn state and no Gateway
+// history. Every tool step and its result stay in this request's local memory.
+const PARENT_LUMA_DATABASES = new Set(["timetable", "subjects_data", "school_data", "learning"]);
+async function parentTurn(env: any, body: any) {
+  const text = typeof body?.text === "string" ? body.text.trim() : "";
+  if (!text || text.length > 5000) throw new Error("invalid_turn");
+  const catalog = databaseCatalog(PARENT_LUMA_DATABASES);
+  let action = await callLuma(env, "/parent-turn", "POST", { text, catalog });
+  const events: any[] = [];
+  let selected: any[] = [];
+  let allowedDatabases = new Set<string>();
+  for (let count = 0; count < 5; count++) {
+    if (action.type === "inspect_databases") {
+      const databases = selectedDatabaseCatalog(action, PARENT_LUMA_DATABASES);
+      if (!databases.length) return { text: "Je ne trouve pas les informations scolaires nécessaires.", show: true, events };
+      allowedDatabases = new Set(databases.map(item => item.database));
+      if (action.speech) events.push({ phase: "analyse", text: String(action.speech).slice(0, 220) });
+      action = await callLuma(env, "/parent-continue", "POST", {
+        text,
+        previous: action,
+        result: { type: "tables", databases },
+      });
+      continue;
+    }
+    if (action.type === "inspect") {
+      selected = selectedSchemas(action, allowedDatabases);
+      if (!selected.length) return { text: "Je ne trouve pas les tables nécessaires. Peux-tu préciser ce que tu veux consulter ?", show: true, events };
+      if (action.speech) events.push({ phase: "analyse", text: String(action.speech).slice(0, 220) });
+      action = await callLuma(env, "/parent-continue", "POST", { text, previous: action, result: { type: "schemas", tables: selected } });
+      continue;
+    }
+    if (action.type === "read") {
+      if (!PARENT_LUMA_DATABASES.has(String(action.database || ""))) {
+        return { text: "Je ne peux pas consulter cet espace depuis le compte parent.", show: true, events };
+      }
+      if (action.speech) events.push({ phase: "lecture", text: String(action.speech).slice(0, 220) });
+      const rows = await readRows(env, action, selected);
+      action = await callLuma(env, "/parent-continue", "POST", { text, previous: action, result: { type: "rows", database: action.database, table: action.table, rows } });
+      continue;
+    }
+    // Defense in depth: no parent request ever reaches guard/commit paths.
+    if (action.type === "propose_update" || action.type === "propose_create") {
+      return { text: "En mode parent, je peux consulter les informations, mais je ne peux rien modifier.", show: true, events };
+    }
+    return { text: String(action.text || "Je n’ai pas pu répondre pour le moment.").slice(0, MAX_REPLY), show: action.show !== false, events };
+  }
+  return { text: "Je n’ai pas pu terminer cette consultation. Reformule ta question en une seule demande.", show: true, events };
+}
+
 export async function LumaFunction(env: any, path: string, method: string, body: any, payload: any) {
   const userId = safeUserId(payload);
-  if (!userId || payload?.role !== "student") return jsonResponse({ error: "forbidden" }, 403);
+  const role = payload?.role;
+  if (!userId || !["student", "parent"].includes(role)) return jsonResponse({ error: "forbidden" }, 403);
   try {
+    if (role === "parent") {
+      if (path === "turn" && method === "POST") return jsonResponse(await parentTurn(env, body));
+      if (path === "speak" && method === "POST") {
+        const speech = await callLuma(env, "/speak", "POST", { text: body?.text });
+        return jsonResponse(speech);
+      }
+      if (path === "transcribe" && method === "POST") {
+        const audio = typeof body?.audio === "string" ? body.audio : "";
+        if (!audio || audio.length > 15 * 1024 * 1024) return jsonResponse({ error: "invalid_audio" }, 413);
+        return jsonResponse(await callLuma(env, "/transcribe", "POST", { audio, mime: String(body?.mime || "audio/webm").slice(0, 60), lang: "fr" }));
+      }
+      return jsonResponse({ error: "parent_read_only" }, 403);
+    }
     if (path === "turn" && method === "POST") return jsonResponse(await turn(env, body, userId));
+    if (path === "speak" && method === "POST") {
+      const speech = await callLuma(env, "/speak", "POST", { text: body?.text });
+      return jsonResponse(speech);
+    }
     if (path === "conversations" && method === "GET") return jsonResponse(await lumaConversations(env, userId));
     if (path.startsWith("conversations/") && method === "GET") {
       return jsonResponse(await lumaConversation(env, userId, path.slice("conversations/".length)));
@@ -579,7 +648,7 @@ export async function LumaFunction(env: any, path: string, method: string, body:
     if (path === "transcribe" && method === "POST") {
       const audio = typeof body?.audio === "string" ? body.audio : "";
       if (!audio || audio.length > 15 * 1024 * 1024) return jsonResponse({ error: "invalid_audio" }, 413);
-      return jsonResponse(await aiTranscribe(env, { audio, mime: String(body?.mime || "audio/webm").slice(0, 60), lang: "fr" }));
+      return jsonResponse(await callLuma(env, "/transcribe", "POST", { audio, mime: String(body?.mime || "audio/webm").slice(0, 60), lang: "fr" }));
     }
     return jsonResponse({ error: "not_found" }, 404);
   } catch (error) {

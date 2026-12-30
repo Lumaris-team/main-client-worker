@@ -119,6 +119,7 @@ async function handle(request, env, ctx) {
       // ED read endpoints. Everything else is refused.
       if (session.payload?.role === "parent") {
         const parentOk =
+          ((url.pathname === "/api/luma/turn" || url.pathname === "/api/luma/transcribe" || url.pathname === "/api/luma/speak") && method === "POST") ||
           ((url.pathname === "/api/tasks/list" || url.pathname === "/api/tasks/meta") && method === "POST") ||
           (url.pathname === "/api/subjects/list" && method === "POST") ||
           // Register/unregister this device's own push token, nothing else.
