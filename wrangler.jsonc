@@ -60,7 +60,7 @@
     { "binding": "settings", "database_name": "settings", "database_id": "3d41d88a-e2f3-4b30-bfec-97fc49a4004a" },
     { "binding": "storage", "database_name": "storage", "database_id": "9cfb9eb2-8f45-4b86-8ab1-3807928e644a" },
     { "binding": "learning", "database_name": "learning", "database_id": "81b6860b-f4e2-44e3-94ae-670ab4c96cbe"},
-    { "binding": "luma_data", "database_name": "luma_data", "database_id": "__D1_ID_luma_data__"}
+    { "binding": "luma_data", "database_name": "luma_data", "database_id": "da2dfc52-1b1c-440c-9924-1f2276300d9b"}
   ],
   "workflows": [
     {
