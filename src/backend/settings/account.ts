@@ -169,6 +169,22 @@ export async function AccountFunction(env, sub, method, body, sessionPayload, ip
     return changeStudentPassword(env, ip, body);
   }
 
+  // Mot de passe parent : contrairement au mot de passe étudiant, aucun
+  // ancien mot de passe n'est exigé — la session compte suffit (les sessions
+  // "parent" sont déjà refusées en amont par le garde parent_read_only).
+  if (method === "POST" && path === "/parents-password") {
+    const next = typeof body?.next === "string" ? body.next : "";
+    if (next.length < PASSWORD_MIN || next.length > PASSWORD_MAX) return { error: "invalid_new_password" };
+    if (!env.UPDATER) return { error: "updater_binding_missing" };
+    const res = await env.UPDATER.fetch("https://updater.internal/credentials/store/PARENTS_PASSWORD", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ value: next }),
+    });
+    if (!res.ok) return { error: "update_failed" };
+    return { changed: true };
+  }
+
   // Historique des connexions : relaye à authentication-client-worker via
   // le service binding, filtré sur l'utilisateur de la session.
   if (method === "POST" && path === "/logins") {
