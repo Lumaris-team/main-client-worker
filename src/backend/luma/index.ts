@@ -462,12 +462,29 @@ async function turn(env: any, body: any, userId: string) {
   const initiative = normalizedInitiative(body?.initiative);
   let conversationId = safeConversationId(body?.conversation_id);
   let conversationName = String(body?.conversation_name || "Luma").slice(0, 100);
-  let action = await callLuma(env, "/turn", "POST", { user_id: userId, text, catalog: databaseCatalog(), write_policy: writePolicy, initiative, conversation_id: conversationId, conversation_name: conversationName });
+  let action: any;
+  let selected: any[] = [];
+  let allowedDatabases = new Set<string>();
+  if (body?.execute_turn_id) {
+    const databases = selectedDatabaseCatalog({ databases: body?.databases });
+    if (!databases.length) throw new Error("invalid_luma_plan");
+    allowedDatabases = new Set(databases.map(item => item.database));
+    action = await callLuma(env, "/continue", "POST", {
+      user_id: userId,
+      turn_id: String(body.execute_turn_id),
+      result: { type: "tables", databases },
+    });
+  } else {
+    action = await callLuma(env, "/turn", "POST", { user_id: userId, text, catalog: databaseCatalog(), write_policy: writePolicy, initiative, conversation_id: conversationId, conversation_name: conversationName, prepare_only: true });
+    if (action.type === "research" || action.type === "inspect_databases") {
+      const databases = selectedDatabaseCatalog(action);
+      if (!databases.length) return { text: "Je ne trouve pas les espaces de données nécessaires. Peux-tu préciser ce que tu veux consulter ?", show: true };
+      return { type: "research", intro: String(action.intro || action.speech || "").slice(0, 220), turn_id: action.turn_id, databases: databases.map(item => item.database), conversation_id: action.conversation_id, conversation_name: action.conversation_name };
+    }
+  }
   conversationId = safeConversationId(action?.conversation_id) || conversationId;
   conversationName = String(action?.conversation_name || conversationName).slice(0, 100);
   const events: any[] = [];
-  let selected: any[] = [];
-  let allowedDatabases = new Set<string>();
   for (let count = 0; count < 5; count++) {
     if (action.type === "inspect_databases") {
       const databases = selectedDatabaseCatalog(action);
@@ -561,10 +578,34 @@ async function parentTurn(env: any, body: any) {
   const text = typeof body?.text === "string" ? body.text.trim() : "";
   if (!text || text.length > 5000) throw new Error("invalid_turn");
   const catalog = databaseCatalog(PARENT_LUMA_DATABASES);
-  let action = await callLuma(env, "/parent-turn", "POST", { text, catalog });
+  let action: any;
   const events: any[] = [];
   let selected: any[] = [];
   let allowedDatabases = new Set<string>();
+  if (body?.execute_plan && typeof body.execute_plan === "object") {
+    const plan = body.execute_plan;
+    if (plan.type !== "inspect_databases") throw new Error("invalid_luma_plan");
+    const databases = selectedDatabaseCatalog(plan, PARENT_LUMA_DATABASES);
+    if (!databases.length) throw new Error("invalid_luma_plan");
+    allowedDatabases = new Set(databases.map(item => item.database));
+    action = await callLuma(env, "/parent-continue", "POST", {
+      text,
+      previous: { type: "inspect_databases", databases: [...allowedDatabases] },
+      result: { type: "tables", databases },
+    });
+  } else {
+    action = await callLuma(env, "/parent-turn", "POST", { text, catalog, prepare_only: true });
+    if (action.type === "research") {
+      const databases = selectedDatabaseCatalog(action.plan, PARENT_LUMA_DATABASES);
+      if (!databases.length) return { text: "Je ne trouve pas les informations scolaires nécessaires.", show: true };
+      return { type: "research", intro: String(action.intro || "").slice(0, 220), plan: { type: "inspect_databases", databases: databases.map(item => item.database) } };
+    }
+    if (action.type === "inspect_databases") {
+      const databases = selectedDatabaseCatalog(action, PARENT_LUMA_DATABASES);
+      if (!databases.length) return { text: "Je ne trouve pas les informations scolaires nécessaires.", show: true };
+      return { type: "research", intro: String(action.intro || action.speech || "").slice(0, 220), plan: { type: "inspect_databases", databases: databases.map(item => item.database) } };
+    }
+  }
   for (let count = 0; count < 5; count++) {
     if (action.type === "inspect_databases") {
       const databases = selectedDatabaseCatalog(action, PARENT_LUMA_DATABASES);
