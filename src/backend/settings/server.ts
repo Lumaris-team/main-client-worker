@@ -21,6 +21,12 @@ export function canManageServer(payload: any) {
 // Short machine codes are kept: the interface translates them.
 function hideDetail(value: unknown) {
   const text = String(value ?? "");
+  if (/CLOUDFLARE_ACCOUNT_TOKEN.*(?:not configured|missing)/i.test(text)) return "cloudflare_token_missing";
+  if (/CLOUDFLARE_ACCOUNT_ID.*(?:not configured|missing)/i.test(text)) return "cloudflare_account_missing";
+  if (/unknown worker/i.test(text)) return "worker_not_configured";
+  if (/\b(?:401|403)\b|unauthori[sz]ed|forbidden|permission denied/i.test(text)) return "cloudflare_access_denied";
+  if (/\b404\b|not found|unknown route/i.test(text)) return "updater_route_unavailable";
+  if (/github|repository archive|cannot download repository/i.test(text)) return "worker_source_unavailable";
   if (/^[a-z0-9_]{1,64}$/.test(text)) return text;
   console.warn(JSON.stringify({ lvl: "warn", ev: "server.step.failed", error: text.slice(0, 1000) }));
   return "step_failed";
@@ -45,11 +51,21 @@ async function updaterRequest(env, path: string, method: "GET" | "POST") {
     return { status: 503, body: { error: "updater_unavailable" }, ok: false };
   }
   try {
-    const response = await env.UPDATER.fetch(new Request(`https://update-client-account${path}`, {
+    // Keep the same internal hostname used by the other updater callers
+    // (credentials and usage statistics) so the worker's internal-only route
+    // check has one canonical origin.
+    const response = await env.UPDATER.fetch(new Request(`https://updater.internal${path}`, {
       method,
       headers: { Accept: "application/json" },
     }));
     const body = withoutDetails(await response.json().catch(() => ({})));
+    if (!response.ok && !body?.error) {
+      body.error = response.status === 404
+        ? "updater_route_unavailable"
+        : response.status === 401 || response.status === 403
+          ? "cloudflare_access_denied"
+          : "step_failed";
+    }
     return { status: response.status, body, ok: response.ok };
   } catch {
     return { status: 502, body: { error: "updater_unreachable" }, ok: false };
@@ -85,6 +101,12 @@ export async function ServerSettingsFunction(env, path: string, method: string, 
         workers: safeWorkerReport(fleet.body?.workers),
         storage: fleet.body?.storage || null,
         ai_gateways: fleet.body?.ai_gateways || [],
+        manager: fleet.ok && fleet.body?.manager && typeof fleet.body.manager === "object"
+          ? {
+              token_configured: fleet.body.manager.token_configured === true,
+              account_configured: fleet.body.manager.account_configured === true,
+            }
+          : null,
         resources: resources.ok ? resources.body : { error: "resources_unavailable" },
         ...(fleet.ok ? {} : { fleet_error: "fleet_diagnostics_unavailable" }),
       },

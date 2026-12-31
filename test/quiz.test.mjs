@@ -3,15 +3,14 @@ import assert from 'node:assert/strict';
 import './resolve.mjs';
 const {QuizFunction,QuizStore} = await import('../src/backend/quiz/index.ts');
 
-test('a missing directory secret stops creation before any lesson or AI request', async () => {
-  const result = await QuizFunction({QUIZ_STORE:{}}, 'create', 'POST', {scope:'chapter',chapter_id:1}, 'creator');
+test('a missing quiz store stops creation before any lesson or AI request', async () => {
+  const result = await QuizFunction({}, 'create', 'POST', {scope:'chapter',chapter_id:1}, 'creator');
   assert.equal(result.status, 503);
 });
 
 test('only the creator registers a quiz, the internal guest check returns only an expiry',async t=>{
   const stores = new Map();
   const env = {
-    LUMAQUIZ_DIRECTORY_KEY: 'example',
     QUIZ_STORE: {
       idFromName: code=>code,
       get(code) {
@@ -33,10 +32,19 @@ test('only the creator registers a quiz, the internal guest check returns only a
       {type:'choice',prompt:'Capitale ?',options:['Vienne','Paris'],correct:1}
     ]})})}
   };
-  let attempts=0;
+  let attempts=0, published;
+  const confirm = body => QuizFunction(env,'confirm','POST',body,'');
   t.mock.method(globalThis,'fetch',async(_,init)=>{
-    assert.equal(JSON.parse(init.body).username,'creator');
+    const sent = JSON.parse(init.body);
+    assert.equal(sent.username,'creator');
     if (!attempts++) return Response.json({ok:false},{status:409});
+    // The site calls the account back before listing the code.
+    published = {code:sent.code,proof:sent.proof};
+    assert.equal((await confirm({...published,proof:'wrong'})).status,404);
+    assert.equal((await confirm({code:sent.code})).status,404);
+    const answer = await confirm(published);
+    assert.equal(answer.status,200);
+    assert.deepEqual(await answer.json(),{confirmed:true});
     return Response.json({ok:true});
   });
   const create = (user,grader_model='org/example:free')=>QuizFunction(env,'create','POST',{
@@ -49,6 +57,10 @@ test('only the creator registers a quiz, the internal guest check returns only a
   assert.equal(attempts,2);
   assert.equal(created.questions_count,2);
   const {code,fetch_key}=created;
+  assert.equal(JSON.stringify(created).includes(published.proof),false);
+  const clock = t.mock.method(Date,'now',()=>new Date().getTime()+3*60*1000);
+  assert.equal((await confirm(published)).status,404);
+  clock.mock.restore();
   assert.equal((await QuizFunction(env,'fetch','POST',{code,fetch_key},'creator')).status,403);
   const info=await (await QuizFunction(env,'info','POST',{code},'',true)).json();
   assert.deepEqual(Object.keys(info),['expires_at']);

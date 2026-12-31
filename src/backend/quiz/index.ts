@@ -6,6 +6,9 @@
 //       code à 6 chiffres enregistré dans
 //       l'annuaire main-website (code → compte) pour que les joueurs
 //       rejoignent le bon worker.
+//   POST /api/quiz/confirm  {code, proof}   (appelé par le site, sans session)
+//     → confirme que ce compte vient bien de créer ce code. Aucune donnée
+//       du quiz n’est renvoyée et aucune clé partagée n’est nécessaire.
 //   POST /api/quiz/fetch    {code, fetch_key}   (interne uniquement)
 //     → quiz complet (réponses incluses — notation côté room).
 //   POST /api/quiz/grade    {code, fetch_key, question, answer}  (interne)
@@ -18,13 +21,15 @@
 // Les questions et la clé restent dans le compte de l’hôte pendant 6 h.
 
 import { aiRun } from "../ai_client.js";
+import { logWarn, errMsg } from "../../log.js";
 
 const QUIZ_TTL = 6 * 3600; // secondes — même durée que l’annuaire
+const PROOF_TTL = 2 * 60 * 1000; // ms — le site confirme juste après la création
 const CACHE_PREFIX = "https://lumaquiz-cache.internal/quiz/";
 const GRADER_MODELS: Record<string, string> = {
   gemini: "gemini-2.5-flash",
   groq: "llama-3.3-70b-versatile",
-  workers: "@cf/meta/llama-3.3-70b-instruct-fp8-fastest",
+  workers: "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
 };
 const FORMAT_LABELS: Record<string, string> = {
   choice: "choice (QCM : une seule bonne réponse, options A/B/C/D)",
@@ -260,28 +265,44 @@ function parseKnowledgeReport(raw: string): string {
 
 // ---------- Annuaire code → compte (main-website) ----------
 
-async function registerCode(env, code: string, username: string) {
+// The site calls this account back on /api/quiz/confirm before listing the
+// code, so no account can publish a code in the name of another one.
+async function registerCode(env, code: string, username: string, proof: string) {
   const site = String(env.LUMAQUIZ_SITE || "https://lumaris.fr.eu.org").replace(/\/+$/, "");
-  const key = String(env.LUMAQUIZ_DIRECTORY_KEY || "");
   try {
     const res = await fetch(`${site}/api/lumaquiz/register`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ key, code, username, ttl: QUIZ_TTL }),
+      body: JSON.stringify({ code, username, proof, ttl: QUIZ_TTL }),
+      signal: AbortSignal.timeout(20000),
     });
-    const result: any = await res.json();
+    const result: any = await res.json().catch(() => null);
     if (res.status === 409) return "taken";
-    return res.ok && result?.ok === true;
-  } catch {
+    if (res.ok && result?.ok === true) return true;
+    logWarn("quiz.register.refused", { status: res.status });
+    return res.status === 403 ? "refused" : false;
+  } catch (e) {
+    logWarn("quiz.register.failed", { error: errMsg(e) });
     return false;
   }
+}
+
+async function quizConfirm(env, body: any) {
+  const code = String(body?.code || "");
+  const proof = typeof body?.proof === "string" ? body.proof : "";
+  if (!env.QUIZ_STORE || !/^\d{6}$/.test(code) || !proof) return json({ confirmed: false }, 404);
+  const response = await quizStore(env, code).fetch("https://quiz.internal/");
+  const quiz: any = response.ok ? await response.json() : null;
+  const confirmed = !!quiz?.publish_proof && quiz.publish_proof === proof &&
+    Date.now() - quiz.created_at < PROOF_TTL;
+  return json({ confirmed }, confirmed ? 200 : 404);
 }
 
 // ---------- Handlers ----------
 
 async function quizCreate(env, body: any, username: string) {
-  if (!env.QUIZ_STORE || typeof env.LUMAQUIZ_DIRECTORY_KEY !== "string" || !env.LUMAQUIZ_DIRECTORY_KEY.trim()) {
-    return json({ error: "La création de quiz n’est pas encore configurée sur ce compte." }, 503);
+  if (!env.QUIZ_STORE) {
+    return json({ error: "Le stockage des quiz n’est pas installé sur ce compte. Mets à jour le serveur principal, puis réessaie." }, 503);
   }
   const source = await gatherSource(env, body);
   if ("error" in source) return json({ error: source.error }, 400);
@@ -321,7 +342,7 @@ async function quizCreate(env, body: any, username: string) {
     return json({ error: "Choisis le modèle IA qui préparera les bilans individuels." }, 400);
   }
   if ((explicit || graderProvider) && (
-    !["gemini", "groq", "workers", "openai", "anthropic", "openrouter"].includes(graderProvider)
+    !/^[a-z0-9][a-z0-9_-]{0,59}$/.test(graderProvider)
     || typeof graderModel !== "string" || !/^[a-zA-Z0-9_@.\/:+-]{1,200}$/.test(graderModel)
     || graderModel.includes("..")
   )) return json({ error: "Modèle de correction invalide." }, 400);
@@ -357,6 +378,7 @@ async function quizCreate(env, body: any, username: string) {
   const quiz = {
     code: "",
     fetch_key: fetchKey,
+    publish_proof: crypto.randomUUID(),
     title: String(body?.title || "").trim().slice(0, 120) || source.title,
     subject_id: Number(body?.subject_id) || null,
     chapter_id: Number(body?.chapter_id) || null,
@@ -368,19 +390,23 @@ async function quizCreate(env, body: any, username: string) {
     knowledge_report: knowledgeReport,
   };
   let registered = false;
+  let refused = false;
   for (let attempt = 0; attempt < 10; attempt++) {
     quiz.code = newCode();
     const store = quizStore(env, quiz.code);
     const saved = await store.fetch("https://quiz.internal/", { method: "PUT", body: JSON.stringify(quiz) });
     if (saved.status === 409) continue;
     if (!saved.ok) break;
-    const status = await registerCode(env, quiz.code, username);
+    const status = await registerCode(env, quiz.code, username, quiz.publish_proof);
     if (status === true) { registered = true; break; }
     await store.fetch("https://quiz.internal/", { method: "DELETE" });
+    refused = status === "refused";
     if (status !== "taken") break;
   }
   if (!registered) {
-    return json({ error: "Impossible de publier le code du quiz. Réessayez dans un instant." }, 503);
+    return json({ error: refused
+      ? "Le site Lumaris n’a pas pu vérifier ce compte. Le site doit peut-être être mis à jour."
+      : "Impossible de publier le code du quiz. Réessaie dans un instant." }, 503);
   }
 
   return json({
@@ -516,6 +542,9 @@ ${clippedMaterial}`;
 export async function QuizFunction(env, subpath, method, body, username, internal = false) {
   const action = String(subpath || "").replace(/^\/+|\/+$/g, "") || "create";
   if (method !== "POST") return json({ error: "method_not_allowed" }, 405);
+
+  // Public on purpose: it only answers yes or no to a fresh random proof.
+  if (action === "confirm") return await quizConfirm(env, body);
 
   // The account worker validates the session for creation. The room uses
   // its local MAIN_CLIENT service binding for the remaining operations.

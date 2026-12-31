@@ -89,6 +89,21 @@ async function handle(request, env, ctx) {
       }
     }
 
+    // The site confirms a new quiz code with the account that created it.
+    // No session here: the answer is yes or no to a short-lived random proof.
+    if (url.pathname === "/api/quiz/confirm") {
+      if (method !== "POST") return failure(404,"not_found");
+      try {
+        const result = await QuizFunction(env, "confirm", method, await readBody(request,url.pathname), "");
+        return new Response(result.body, { status: result.status, headers: corsHeaders });
+      } catch (e) {
+        if (e instanceof RangeError) return failure(413,"too_large");
+        if (e instanceof SyntaxError) return failure(400,"invalid_request");
+        logWarn("quiz.confirm.error", { error: errMsg(e) });
+        return failure(503,"unavailable");
+      }
+    }
+
     if (url.pathname.startsWith("/api/")) {
       // LumaQuiz internals: info/fetch/grade/report are only reachable through the
       // service-binding hostname ("main-client-worker") — public traffic

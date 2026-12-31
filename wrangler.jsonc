@@ -13,7 +13,7 @@
     "MODE": "production",
     "SITE": "enabled",
     // Annuaire LUMAQUIZ : enregistre chaque code créé sur main-website.
-    // Ajouter le secret Wrangler LUMAQUIZ_DIRECTORY_KEY partagé avec main-website.
+    // Aucune clé à installer : le site rappelle /api/quiz/confirm pour vérifier.
     "LUMAQUIZ_SITE": "https://lumaris.fr.eu.org"
   },
   // ÉcoleDirecte is contacted by the user's device; filtered feeds are sent
