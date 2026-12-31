@@ -34,7 +34,7 @@ test("the public database action reaches the updater storage reconciliation rout
   } } };
   const result = await ServerSettingsFunction(env, "/action", "POST", { action: "database" });
   assert.equal(result.status, 200);
-  assert.equal(new URL(calls[0].url).origin, "https://update-client-account");
+  assert.equal(new URL(calls[0].url).origin, "https://updater.internal");
   assert.equal(new URL(calls[0].url).pathname, "/storage");
   assert.equal(calls[0].method, "POST");
   assert.deepEqual(result.body.result.rows_updated, ["customization: 2 (ensure_rows defaults)"]);

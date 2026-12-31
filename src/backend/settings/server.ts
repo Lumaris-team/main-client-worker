@@ -58,7 +58,10 @@ async function updaterRequest(env, path: string, method: "GET" | "POST") {
       method,
       headers: { Accept: "application/json" },
     }));
-    const body = withoutDetails(await response.json().catch(() => ({})));
+    const parsed = await response.json().catch(() => ({}));
+    const body = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? withoutDetails(parsed)
+      : {};
     if (!response.ok && !body?.error) {
       body.error = response.status === 404
         ? "updater_route_unavailable"
