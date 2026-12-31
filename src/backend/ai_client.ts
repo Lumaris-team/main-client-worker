@@ -30,6 +30,9 @@ async function aiFetch(env, pathWithQuery, { method = "POST", body, headers, all
   }
   const res = await env.AI_CLIENT.fetch(new Request(`https://ai.internal/${pathWithQuery}`, init));
   const data = await res.json().catch(() => ({}));
+  // Expected refusals (missing key, provider down) carry a readable message.
+  // Internal failures (5xx) still throw and stay hidden from the browser.
+  if (allowError && res.status < 500 && data?.error) return data;
   if (!res.ok || (data?.error && !allowError)) {
     throw new Error(data?.error || `AI worker error (${res.status})`);
   }
@@ -93,7 +96,7 @@ export async function aiTranscribe(env, { audio, mime, lang }: any = {}) {
 
 // Live model catalog for one provider (settings → AI preferences picker).
 export async function aiModels(env, provider) {
-  return await aiFetch(env, `models?provider=${encodeURIComponent(provider)}`, { method: "GET" });
+  return await aiFetch(env, `models?provider=${encodeURIComponent(provider)}`, { method: "GET", allowError: true });
 }
 
 export async function aiProviders(env, subpath = "", method = "GET", body = {}, search = "") {
