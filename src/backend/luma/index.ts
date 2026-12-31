@@ -611,7 +611,7 @@ export async function LumaFunction(env: any, path: string, method: string, body:
     if (role === "parent") {
       if (path === "turn" && method === "POST") return jsonResponse(await parentTurn(env, body));
       if (path === "speak" && method === "POST") {
-        const speech = await callLuma(env, "/speak", "POST", { text: body?.text });
+        const speech = await callLuma(env, "/speak", "POST", { text: body?.text, fallback: body?.fallback === true });
         return jsonResponse(speech);
       }
       if (path === "transcribe" && method === "POST") {
@@ -623,7 +623,7 @@ export async function LumaFunction(env: any, path: string, method: string, body:
     }
     if (path === "turn" && method === "POST") return jsonResponse(await turn(env, body, userId));
     if (path === "speak" && method === "POST") {
-      const speech = await callLuma(env, "/speak", "POST", { text: body?.text });
+      const speech = await callLuma(env, "/speak", "POST", { text: body?.text, fallback: body?.fallback === true });
       return jsonResponse(speech);
     }
     if (path === "conversations" && method === "GET") return jsonResponse(await lumaConversations(env, userId));
