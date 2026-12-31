@@ -353,7 +353,11 @@ async function quizCreate(env, body: any, username: string) {
   const raw = await aiRun(env, {
     model: "@cf/openai/gpt-oss-120b",
     prompt: buildQuizPrompt(source.text, opts),
-    maxTokens: 12000,
+    // Keep the requested output within the common limits of the models that
+    // can be selected in the exercise priority list. Thirty compact questions
+    // fit in this budget; asking for 12k can trigger Workers AI 7003 on models
+    // whose output limit is lower than their context window.
+    maxTokens: Math.min(4096, Math.max(1536, count * 136)),
     context: "exercise",
     userId: username,
     webSearch: false,
@@ -365,6 +369,11 @@ async function quizCreate(env, body: any, username: string) {
     plan: null,
   });
   if (!raw?.ok || !raw.response) {
+    logWarn("quiz.generation.failed", {
+      provider: raw?.provider || null,
+      model: raw?.model || null,
+      error: String(raw?.error || "La génération IA a échoué.").slice(0, 500),
+    });
     return json({ error: raw?.error || "La génération IA a échoué." }, 502);
   }
   let questions: any[];
