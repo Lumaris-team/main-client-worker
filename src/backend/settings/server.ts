@@ -17,6 +17,29 @@ export function canManageServer(payload: any) {
   return payload?.role === "student" && typeof payload?.sub === "string" && Boolean(payload.sub);
 }
 
+// Raw failure details (SQL, URLs, provider answers) stay in the Worker logs.
+// Short machine codes are kept: the interface translates them.
+function hideDetail(value: unknown) {
+  const text = String(value ?? "");
+  if (/^[a-z0-9_]{1,64}$/.test(text)) return text;
+  console.warn(JSON.stringify({ lvl: "warn", ev: "server.step.failed", error: text.slice(0, 1000) }));
+  return "step_failed";
+}
+
+function withoutDetails(value: any): any {
+  if (Array.isArray(value)) return value.map(withoutDetails);
+  if (!value || typeof value !== "object") return value;
+  const failed = value.status === "error";
+  return Object.fromEntries(Object.entries(value).map(([key, item]: [string, any]) => {
+    if (key === "error" && item) return [key, hideDetail(typeof item === "string" ? item : JSON.stringify(item))];
+    if (key === "errors" && Array.isArray(item)) {
+      return [key, item.map((entry) => hideDetail(typeof entry === "string" ? entry : JSON.stringify(entry)))];
+    }
+    if (key === "message" && failed) return [key, hideDetail(item)];
+    return [key, withoutDetails(item)];
+  }));
+}
+
 async function updaterRequest(env, path: string, method: "GET" | "POST") {
   if (!env.UPDATER?.fetch) {
     return { status: 503, body: { error: "updater_unavailable" }, ok: false };
@@ -26,7 +49,7 @@ async function updaterRequest(env, path: string, method: "GET" | "POST") {
       method,
       headers: { Accept: "application/json" },
     }));
-    const body = await response.json().catch(() => ({}));
+    const body = withoutDetails(await response.json().catch(() => ({})));
     return { status: response.status, body, ok: response.ok };
   } catch {
     return { status: 502, body: { error: "updater_unreachable" }, ok: false };

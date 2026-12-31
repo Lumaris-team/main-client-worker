@@ -8,9 +8,9 @@
 // POST   /api/settings/account/password           → { current, next }
 // POST   /api/settings/account/logins              → { cursor?, limit? }
 //
-// Le mot de passe n'est jamais stocké ici : on vérifie l'actuel via
-// authentication-client-worker (route interne), puis l'updater écrit la
-// nouvelle valeur dans le Secret Store (whitelist MAIN_PASSWORD).
+// Le mot de passe n'est jamais stocké en clair : authentication-client-worker
+// vérifie l'actuel et calcule l'empreinte salée du nouveau (routes internes),
+// puis l'updater écrit cette empreinte dans le Secret Store.
 
 const NAME_MAX = 60;
 const PASSWORD_MIN = 8;
@@ -108,6 +108,22 @@ async function passwordConflict(env, ip, next, otherRole) {
   return check.error === "wrong_password" ? null : check.error;
 }
 
+// Without a valid hash nothing is written: an older authentication worker
+// must never lead to a clear password being stored.
+async function storePassword(env, name, password) {
+  const hashed = await env.AUTH_CLIENT_WORKER.fetch("https://authentication-client-worker/api/password/hash", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password }),
+  }).catch(() => null);
+  const hash = hashed?.ok ? (await hashed.json().catch(() => null))?.hash : null;
+  if (typeof hash !== "string" || !hash.startsWith("pbkdf2-sha256$")) return false;
+  const res = await env.UPDATER.fetch(`https://updater.internal/credentials/store/${name}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ value: hash }),
+  });
+  return res.ok;
+}
+
 async function changeStudentPassword(env, ip, body, username) {
   const current = typeof body?.current === "string" ? body.current : "";
   const next = typeof body?.next === "string" ? body.next : "";
@@ -122,12 +138,7 @@ async function changeStudentPassword(env, ip, body, username) {
   if (conflict) return { error: conflict };
 
   if (!env.UPDATER) return { error: "updater_binding_missing" };
-  const res = await env.UPDATER.fetch("https://updater.internal/credentials/store/MAIN_PASSWORD", {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ value: next }),
-  });
-  if (!res.ok) return {error:"update_failed"};
+  if (!await storePassword(env, "MAIN_PASSWORD", next)) return {error:"update_failed"};
   const reset = await env.AUTH_CLIENT_WORKER.fetch("https://authentication-client-worker/api/session/reset", {
     method:"POST", headers:{"Content-Type":"application/json"}, body:"{}"
   }).catch(() => null);
@@ -206,12 +217,7 @@ export async function AccountFunction(env, sub, method, body, sessionPayload, ip
     if (!env.UPDATER) return { error: "updater_binding_missing" };
     const conflict = await passwordConflict(env, ip, next, "student");
     if (conflict) return { error: conflict };
-    const res = await env.UPDATER.fetch("https://updater.internal/credentials/store/PARENTS_PASSWORD", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ value: next }),
-    });
-    if (!res.ok) return { error: "update_failed" };
+    if (!await storePassword(env, "PARENTS_PASSWORD", next)) return { error: "update_failed" };
     const reset = await env.AUTH_CLIENT_WORKER.fetch("https://authentication-client-worker/api/session/reset-role", {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ role: "parent" }),
     }).catch(() => null);
