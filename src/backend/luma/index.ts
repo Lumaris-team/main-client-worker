@@ -28,6 +28,14 @@ const WRITE_KEYS: Record<string, string[]> = {
   "subjects_data.chapters": ["lesson_id"],
 };
 const LUMA_CONVERSATION_RE = /^luma-[a-z0-9-]{12,150}$/i;
+function researchIntro(value: unknown, parent = false) {
+  const spoken = String(value || "").trim();
+  if (spoken) return spoken.slice(0, 220);
+  const options = parent
+    ? ["Je vérifie les informations scolaires.", "Je consulte les données utiles.", "Je regarde les éléments du suivi scolaire."]
+    : ["Je vérifie les informations utiles.", "Je consulte les données de ton espace.", "Je regarde ça dans tes données Lumaris."];
+  return options[Math.floor(Math.random() * options.length)];
+}
 
 function safeUserId(payload: any) {
   return String(payload?.sub || payload?.username || payload?.email || "").slice(0, 180);
@@ -479,7 +487,7 @@ async function turn(env: any, body: any, userId: string) {
     if (action.type === "research" || action.type === "inspect_databases") {
       const databases = selectedDatabaseCatalog(action);
       if (!databases.length) return { text: "Je ne trouve pas les espaces de données nécessaires. Peux-tu préciser ce que tu veux consulter ?", show: true };
-      return { type: "research", intro: String(action.intro || action.speech || "").slice(0, 220), turn_id: action.turn_id, databases: databases.map(item => item.database), conversation_id: action.conversation_id, conversation_name: action.conversation_name };
+      return { type: "research", intro: researchIntro(action.intro || action.speech), turn_id: action.turn_id, databases: databases.map(item => item.database), conversation_id: action.conversation_id, conversation_name: action.conversation_name };
     }
   }
   conversationId = safeConversationId(action?.conversation_id) || conversationId;
@@ -598,12 +606,12 @@ async function parentTurn(env: any, body: any) {
     if (action.type === "research") {
       const databases = selectedDatabaseCatalog(action.plan, PARENT_LUMA_DATABASES);
       if (!databases.length) return { text: "Je ne trouve pas les informations scolaires nécessaires.", show: true };
-      return { type: "research", intro: String(action.intro || "").slice(0, 220), plan: { type: "inspect_databases", databases: databases.map(item => item.database) } };
+      return { type: "research", intro: researchIntro(action.intro, true), plan: { type: "inspect_databases", databases: databases.map(item => item.database) } };
     }
     if (action.type === "inspect_databases") {
       const databases = selectedDatabaseCatalog(action, PARENT_LUMA_DATABASES);
       if (!databases.length) return { text: "Je ne trouve pas les informations scolaires nécessaires.", show: true };
-      return { type: "research", intro: String(action.intro || action.speech || "").slice(0, 220), plan: { type: "inspect_databases", databases: databases.map(item => item.database) } };
+      return { type: "research", intro: researchIntro(action.intro || action.speech, true), plan: { type: "inspect_databases", databases: databases.map(item => item.database) } };
     }
   }
   for (let count = 0; count < 5; count++) {
