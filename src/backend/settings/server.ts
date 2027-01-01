@@ -70,7 +70,16 @@ async function updaterRequest(env, path: string, method: "GET" | "POST") {
           : "step_failed";
     }
     return { status: response.status, body, ok: response.ok };
-  } catch {
+  } catch (error) {
+    const name = error instanceof Error ? error.name : "Error";
+    const message = error instanceof Error ? error.message : String(error ?? "");
+    console.warn(JSON.stringify({
+      lvl: "warn",
+      ev: "settings.updater.unreachable",
+      path,
+      name,
+      message: message.slice(0, 300),
+    }));
     return { status: 502, body: { error: "updater_unreachable" }, ok: false };
   }
 }

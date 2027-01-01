@@ -40,6 +40,22 @@ test("the public database action reaches the updater storage reconciliation rout
   assert.deepEqual(result.body.result.rows_updated, ["customization: 2 (ensure_rows defaults)"]);
 });
 
+test("an unreachable updater is logged and returned as a safe error code", async (t) => {
+  const warnings = [];
+  t.mock.method(console, "warn", (message) => warnings.push(message));
+  const env = { UPDATER: { async fetch() {
+    throw new Error("service binding connection reset");
+  } } };
+
+  const result = await ServerSettingsFunction(env, "/action", "POST", { action: "updater" });
+
+  assert.equal(result.status, 502);
+  assert.equal(result.body.result.error, "updater_unreachable");
+  assert.match(warnings[0], /settings\.updater\.unreachable/);
+  assert.match(warnings[0], /service binding connection reset/);
+  assert.equal(JSON.stringify(result.body).includes("connection reset"), false);
+});
+
 test("diagnostics keep deployment metadata private and expose no secret values", async () => {
   const env = { UPDATER: { async fetch(request) {
     const path = new URL(request.url).pathname;
