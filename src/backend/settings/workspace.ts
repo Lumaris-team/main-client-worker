@@ -8,6 +8,8 @@
 //                                        or { prefs: { <setting>: <value> } } bulk upsert
 // DELETE /api/settings/workspace        → body { setting } removes the override
 
+import { PARENT_QUOTA_SETTING, normalizedParentQuota } from "../luma/parent_quota.js";
+
 const SETTING_RE = /^[a-z0-9_.:-]{1,80}$/i;
 const NAVBAR_ORDER_SETTING = "site.navbar.order";
 const NAVBAR_ITEMS = new Set(["workspace", "all", "home", "luma", "ai", "files", "tools", "websites"]);
@@ -62,7 +64,9 @@ export async function WorkspaceFunction(env, method, body, sessionPayload) {
     const saved = [];
     for (const e of entries) {
       if (!SETTING_RE.test(e.setting)) continue;
-      const value = e.setting === NAVBAR_ORDER_SETTING ? normalizedNavbarOrder(e.value) : e.value;
+      const value = e.setting === NAVBAR_ORDER_SETTING ? normalizedNavbarOrder(e.value)
+        : e.setting === PARENT_QUOTA_SETTING ? normalizedParentQuota(e.value) : e.value;
+      if (e.setting === PARENT_QUOTA_SETTING && !value) return { error: "invalid_parent_quota" };
       const defaultValue = e.setting === NAVBAR_ORDER_SETTING
         ? normalizedNavbarOrder(e.default_value ?? ["workspace", "all", "luma"])
         : e.default_value;

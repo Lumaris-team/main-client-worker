@@ -2,7 +2,7 @@
 
 ## Chemin d’une demande
 
-1. Le client authentifié envoie `POST /api/luma/turn` avec le texte reconnu ou écrit. L’audio brut ne va pas dans D1.
+1. Le client authentifié envoie `POST /api/luma/turn` avec le texte reconnu ou écrit. Ni l’audio ni le texte ne vont dans D1.
 2. `main-client-worker` passe à `luma-client-worker` la liste complète des D1 accessibles, avec leurs noms et usages seulement. Les tables et colonnes n’arrivent qu’après sélection.
 3. Luma choisit les bases et tables nécessaires; le worker principal valide jusqu’à douze bases et douze tables par étape dans `src/backend/luma/catalog.ts`, puis envoie leurs colonnes non sensibles avec types et descriptions.
 4. Les lectures sont générées depuis des colonnes connues, des filtres paramétrés et un maximum de dix lignes. Aucun SQL ne vient du modèle.
@@ -11,17 +11,26 @@
 
 ## Stockage
 
-- `luma_data.luma_messages` conserve l’unique conversation; l’app et le site la rechargent avec `GET /api/luma/history`.
-- `luma_data.luma_turns` conserve seulement l’étape interne en cours.
-- `luma_data.luma_pending_actions` conserve les propositions avec leur compte propriétaire, leur expiration et leur statut.
-- `lumaris-luma` contient des embeddings et des identifiants de message, dans l’index du compte Cloudflare du client. L’index est provisionné par `update-client-account`.
-- `POST /api/luma/reset` efface conversation, étapes, confirmations et vecteurs associés.
+- `GET /api/luma/conversations` et `GET /api/luma/conversations/<id>` lisent l’AI Gateway, seul endroit où les discussions sont gardées. Si elle est illisible, une erreur est affichée.
+- Aucune question ni réponse n’est écrite dans D1 ou Vectorize. `GET /api/luma/history` répond une liste vide pour les apps déjà installées.
+- `luma_data.luma_pending_actions` contient seulement la modification qui attend une confirmation, pendant cinq minutes.
+- `POST /api/luma/reset` supprime de la Gateway la conversation indiquée par `conversation_id` et signale un échec.
 
-L’historique récent est limité à six messages de 1 200 caractères; la mémoire Vectorize fournit au plus trois extraits de 500 caractères. Les tours abandonnés et validations expirées sont purgés au prochain tour.
+Le client envoie ses huit derniers messages dans `recent`, limités à 600 caractères chacun.
 
-Les D1 internes de Luma restent listées dans le catalogue initial. `luma_messages` peut être lue pour la conversation; `luma_turns` et `luma_pending_actions` sont toujours masquées. Toutes les autres tables cataloguées peuvent être lues et leurs colonnes non sensibles peuvent être proposées à l’écriture si la session les possède. Les clés, secrets, jetons et tables techniques restent bloqués même en mode direct.
+`luma_data` n’est jamais proposée à Luma. Toutes les autres tables cataloguées peuvent être lues et leurs colonnes non sensibles peuvent être proposées à l’écriture si la session les possède. Les clés, secrets, jetons et tables techniques restent bloqués même en mode direct.
 
 Les créations structurées couvrent `timetable.tasks`, `repeat_tasks`, `events`, `repeat_events`, ainsi que `school_data.ed_marks`. Luma peut d’abord demander le schéma complet pour expliquer les champs; les dates, le contenu de l’évaluation, le barème et le coefficient sont conservés dans la proposition afin d’être visibles avant l’enregistrement.
+
+## Parents
+
+L’élève choisit le nombre de questions des parents avec la préférence `luma.parent.quota` : `{ "limit": nombre ou null, "period": "day" ou "week" }`. `null` signifie sans limite, `0` coupe Luma pour les parents. `GET /api/luma/parent-quota` renvoie la règle et le nombre déjà utilisé.
+
+Le compteur est vérifié et augmenté par une seule requête SQL, avec les jours et semaines de l’heure française. Une question dont la lecture demande deux appels ne compte qu’une fois : le premier appel remet un ticket à usage unique, valable dix minutes. Une erreur du serveur rend la question. Les parents ne peuvent ni lire ni modifier ce réglage.
+
+## Réponse en deux appels
+
+`POST /api/luma/turn` peut répondre `type: research`. Le client rappelle alors la même route avec `execute_plan` (parents) ou avec `execute_turn_id` et `databases` (élève). Le site et les trois apps suivent cette règle.
 
 ## Réglages IA
 

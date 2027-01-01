@@ -3,6 +3,9 @@ import { LUMA_DATABASES, lumaTable } from "./catalog.js";
 import { TasksFunction } from "../database/tasks.js";
 import { EdMarksFunction } from "../database/ed_marks.js";
 import { WorkspaceFunction } from "../settings/workspace.js";
+import {
+  consumeParentQuestion, issueParentTicket, parentQuotaMessage, parentQuotaStatus, refundParentQuestion, useParentTicket,
+} from "./parent_quota.js";
 
 const MAX_REPLY = 1800;
 const WRITE_POLICIES = new Set(["read_only", "confirm_written", "confirm_voice", "direct"]);
@@ -69,10 +72,12 @@ function normalizeLumaAssistantText(value: unknown) {
     return raw.slice(0, MAX_REPLY);
   }
 }
+// Conversations live only in the AI Gateway: they are never copied into D1.
+const GATEWAY_UNREADABLE = "Les discussions de Luma ne sont pas lisibles pour le moment. Réessaie dans un instant.";
 async function lumaConversations(env: any, userId: string) {
-  const result = await aiProxy(env, "conversations", "GET", undefined, undefined,
-    `?limit=100&offset=0&user_id=${encodeURIComponent(userId)}`);
-  const conversations = (Array.isArray(result?.conversations) ? result.conversations : [])
+  const gateway = await aiProxy(env, "conversations", "GET", undefined, undefined, `?limit=250&offset=0&user_id=${encodeURIComponent(userId)}`).catch(() => null);
+  if (!gateway || gateway.historyError) throw new Error(GATEWAY_UNREADABLE);
+  const conversations = (Array.isArray(gateway.conversations) ? gateway.conversations : [])
     .filter((item: any) => safeConversationId(item?.id))
     .sort((a: any, b: any) => new Date(b?.lastMessageAt || b?.lastPromptDate || 0).getTime() - new Date(a?.lastMessageAt || a?.lastPromptDate || 0).getTime())
     .slice(0, 10)
@@ -87,8 +92,8 @@ async function lumaConversations(env: any, userId: string) {
 async function lumaConversation(env: any, userId: string, conversationId: string) {
   const id = safeConversationId(conversationId);
   if (!id) throw new Error("invalid_conversation_id");
-  const result = await aiProxy(env, `conversations/${encodeURIComponent(id)}`, "GET", undefined, undefined,
-    `?limit=200&offset=0&user_id=${encodeURIComponent(userId)}`);
+  const result = await aiProxy(env, `conversations/${encodeURIComponent(id)}`, "GET", undefined, undefined, `?limit=200&offset=0&user_id=${encodeURIComponent(userId)}`).catch(() => null);
+  if (!result) throw new Error(GATEWAY_UNREADABLE);
   const messages: any[] = [];
   for (const item of (Array.isArray(result?.messages) ? result.messages : [])) {
     const role = item?.role === "user" ? "user" : item?.role === "assistant" ? "assistant" : "";
@@ -126,7 +131,7 @@ function writableColumns(database: string, table: string) {
 }
 function databaseCatalog(allowedNames: Set<string> | null = null) {
   return LUMA_DATABASES
-    .filter(db => !allowedNames || allowedNames.has(db.name))
+    .filter(db => db.name !== "luma_data" && (!allowedNames || allowedNames.has(db.name)))
     .map(db => ({ database: db.name, description: db.description }));
 }
 function selectedDatabaseCatalog(action: any, allowedNames: Set<string> | null = null) {
@@ -136,7 +141,7 @@ function selectedDatabaseCatalog(action: any, allowedNames: Set<string> | null =
   for (const raw of requested) {
     const name = String(raw || "");
     const db = LUMA_DATABASES.find(item => item.name === name);
-    if (!db || (allowedNames && !allowedNames.has(name)) || seen.has(name)) continue;
+    if (!db || name === "luma_data" || (allowedNames && !allowedNames.has(name)) || seen.has(name)) continue;
     selected.push({
       database: db.name,
       description: db.description,
@@ -151,8 +156,8 @@ function selectedDatabaseCatalog(action: any, allowedNames: Set<string> | null =
   return selected;
 }
 function schemaFor(database: string, table: string) {
-  // The internal state and confirmation queue must never be exposed as tools.
-  if (database === "luma_data" && table !== "luma_messages") return null;
+  // The confirmation queue must never be exposed as a tool.
+  if (database === "luma_data") return null;
   const meta = lumaTable(database, table);
   if (!meta) return null;
   const columns = allowedColumns(database, table).map(column => ({ name: column.name, type: column.type, description: column.description }));
@@ -470,59 +475,72 @@ async function turn(env: any, body: any, userId: string) {
   const initiative = normalizedInitiative(body?.initiative);
   let conversationId = safeConversationId(body?.conversation_id);
   let conversationName = String(body?.conversation_name || "Luma").slice(0, 100);
+  const recent = (Array.isArray(body?.recent) ? body.recent : []).slice(-8)
+    .filter((item: any) => item?.role === "user" || item?.role === "assistant")
+    .map((item: any) => ({ role: item.role, text: String(item.text || "").slice(0, 600) }));
   let action: any;
   let selected: any[] = [];
   let allowedDatabases = new Set<string>();
+  // luma-client-worker keeps nothing between two steps: each call carries the
+  // request, its settings, the previous action and the conversation context.
+  let turnId = String(body?.execute_turn_id || "");
+  let history: string | undefined;
+  const session = () => ({ user_id: userId, text, turn_id: turnId, write_policy: writePolicy, initiative, conversation_name: conversationName, recent, history });
+  const next = async (previous: any, result: any) => {
+    const { history: _context, ...action } = previous;
+    const answer = await callLuma(env, "/continue", "POST", { ...session(), previous: action, result });
+    if (typeof answer?.history === "string") history = answer.history;
+    conversationId = safeConversationId(answer?.conversation_id) || conversationId;
+    conversationName = String(answer?.conversation_name || conversationName).slice(0, 100);
+    return answer;
+  };
+  // An answer written here (not by luma-client-worker) still has to reach the
+  // Gateway, otherwise the exchange would be missing from the conversation.
+  const record = async (visible: string) => {
+    await callLuma(env, "/record", "POST", { ...session(), answer: visible }).catch(() => null);
+    return visible;
+  };
   if (body?.execute_turn_id) {
     const databases = selectedDatabaseCatalog({ databases: body?.databases });
     if (!databases.length) throw new Error("invalid_luma_plan");
     allowedDatabases = new Set(databases.map(item => item.database));
-    action = await callLuma(env, "/continue", "POST", {
-      user_id: userId,
-      turn_id: String(body.execute_turn_id),
-      result: { type: "tables", databases },
-    });
+    action = await next({ type: "inspect_databases", databases: [...allowedDatabases] }, { type: "tables", databases });
   } else {
-    action = await callLuma(env, "/turn", "POST", { user_id: userId, text, catalog: databaseCatalog(), write_policy: writePolicy, initiative, conversation_id: conversationId, conversation_name: conversationName, prepare_only: true });
+    action = await callLuma(env, "/turn", "POST", { user_id: userId, text, catalog: databaseCatalog(), write_policy: writePolicy, initiative, conversation_id: conversationId, conversation_name: conversationName, recent, prepare_only: true });
+    turnId = String(action?.turn_id || "");
+    conversationId = safeConversationId(action?.conversation_id) || conversationId;
+    conversationName = String(action?.conversation_name || conversationName).slice(0, 100);
     if (action.type === "research" || action.type === "inspect_databases") {
       const databases = selectedDatabaseCatalog(action);
-      if (!databases.length) return { text: "Je ne trouve pas les espaces de données nécessaires. Peux-tu préciser ce que tu veux consulter ?", show: true };
+      if (!databases.length) {
+        const visible = "Je ne trouve pas les espaces de données nécessaires. Peux-tu préciser ce que tu veux consulter ?";
+        await record(visible);
+        return { text: visible, show: true, conversation_id: action.conversation_id, conversation_name: action.conversation_name };
+      }
       return { type: "research", intro: researchIntro(action.intro || action.speech), turn_id: action.turn_id, databases: databases.map(item => item.database), conversation_id: action.conversation_id, conversation_name: action.conversation_name };
     }
   }
-  conversationId = safeConversationId(action?.conversation_id) || conversationId;
-  conversationName = String(action?.conversation_name || conversationName).slice(0, 100);
   const events: any[] = [];
   for (let count = 0; count < 5; count++) {
     if (action.type === "inspect_databases") {
       const databases = selectedDatabaseCatalog(action);
-      if (!databases.length) return { text: "Je ne trouve pas les espaces de données nécessaires. Peux-tu préciser ce que tu veux consulter ?", show: true, events, conversation_id: conversationId, conversation_name: conversationName };
+      if (!databases.length) return { text: await record("Je ne trouve pas les espaces de données nécessaires. Peux-tu préciser ce que tu veux consulter ?"), show: true, events, conversation_id: conversationId, conversation_name: conversationName };
       allowedDatabases = new Set(databases.map(item => item.database));
       if (action.speech) events.push({ phase: "analyse", text: String(action.speech).slice(0, 220) });
-      action = await callLuma(env, "/continue", "POST", {
-        user_id: userId,
-        turn_id: action.turn_id,
-        result: { type: "tables", databases },
-      });
-      conversationId = safeConversationId(action?.conversation_id) || conversationId;
-      conversationName = String(action?.conversation_name || conversationName).slice(0, 100);
+      action = await next(action, { type: "tables", databases });
       continue;
     }
     if (action.type === "inspect") {
       selected = selectedSchemas(action, allowedDatabases);
-      if (!selected.length) return { text: "Je ne trouve pas les tables nécessaires. Peux-tu préciser ce que tu veux consulter ?", show: true, events, conversation_id: conversationId, conversation_name: conversationName };
+      if (!selected.length) return { text: await record("Je ne trouve pas les tables nécessaires. Peux-tu préciser ce que tu veux consulter ?"), show: true, events, conversation_id: conversationId, conversation_name: conversationName };
       if (action.speech) events.push({ phase: "analyse", text: String(action.speech).slice(0, 220) });
-      action = await callLuma(env, "/continue", "POST", { user_id: userId, turn_id: action.turn_id, result: { type: "schemas", tables: selected } });
-      conversationId = safeConversationId(action?.conversation_id) || conversationId;
-      conversationName = String(action?.conversation_name || conversationName).slice(0, 100);
+      action = await next(action, { type: "schemas", tables: selected });
       continue;
     }
     if (action.type === "read") {
       if (action.speech) events.push({ phase: "lecture", text: String(action.speech).slice(0, 220) });
       const rows = await readRows(env, action, selected);
-      action = await callLuma(env, "/continue", "POST", { user_id: userId, turn_id: action.turn_id, result: { type: "rows", database: action.database, table: action.table, rows } });
-      conversationId = safeConversationId(action?.conversation_id) || conversationId;
-      conversationName = String(action?.conversation_name || conversationName).slice(0, 100);
+      action = await next(action, { type: "rows", database: action.database, table: action.table, rows });
       continue;
     }
     if (action.type === "propose_update") {
@@ -530,22 +548,22 @@ async function turn(env: any, body: any, userId: string) {
         const speech = String(action.speech || "Je regarde cette donnée avant de la modifier.").slice(0, 220);
         events.push({ phase: "action", text: speech });
         if (writePolicy === "read_only") {
-          action = await callLuma(env, "/continue", "POST", { user_id: userId, turn_id: action.turn_id, result: { type: "write_refused", reason: "Le mode lecture seule est activé : aucune donnée n'est modifiée." } });
+          action = await next(action, { type: "write_refused", reason: "Le mode lecture seule est activé : aucune donnée n'est modifiée." });
           continue;
         }
         const proposal = await guardUpdate(env, userId, text, action, String(action.model || ""), writePolicy);
         if (writePolicy === "direct") {
           const visible = "Je prépare l’enregistrement.";
-          await callLuma(env, "/record", "POST", { role: "assistant", text: visible });
+          await record(visible);
           return { text: visible, show: true, events, pending: proposal, auto_confirm: true, conversation_id: conversationId, conversation_name: conversationName };
         }
         const prompt = writePolicy === "confirm_voice" ? "Dis oui pour enregistrer cette modification, ou non pour l'annuler." : "Confirme dans la fenêtre pour l'enregistrer.";
         const visible = prompt.slice(0, MAX_REPLY);
-        await callLuma(env, "/record", "POST", { role: "assistant", text: visible });
+        await record(visible);
         return { text: visible, show: true, events, pending: proposal, conversation_id: conversationId, conversation_name: conversationName };
       } catch (error) {
         const reason = error instanceof Error ? error.message : "guard_denied";
-        action = await callLuma(env, "/continue", "POST", { user_id: userId, turn_id: action.turn_id, result: { type: "write_refused", reason: writeRefusalReason(reason, "update") } });
+        action = await next(action, { type: "write_refused", reason: writeRefusalReason(reason, "update") });
         continue;
       }
     }
@@ -554,29 +572,29 @@ async function turn(env: any, body: any, userId: string) {
         const speech = String(action.speech || "Je regarde tes données avant de les enregistrer.").slice(0, 220);
         events.push({ phase: "action", text: speech });
         if (writePolicy === "read_only") {
-          action = await callLuma(env, "/continue", "POST", { user_id: userId, turn_id: action.turn_id, result: { type: "write_refused", reason: "Le mode lecture seule est activé : aucune donnée n'est créée." } });
+          action = await next(action, { type: "write_refused", reason: "Le mode lecture seule est activé : aucune donnée n'est créée." });
           continue;
         }
         const proposal = await guardCreate(env, userId, text, action, String(action.model || ""), writePolicy);
         if (writePolicy === "direct") {
           const visible = "Je prépare l’enregistrement.";
-          await callLuma(env, "/record", "POST", { role: "assistant", text: visible });
+          await record(visible);
           return { text: visible, show: true, events, pending: proposal, auto_confirm: true, conversation_id: conversationId, conversation_name: conversationName };
         }
         const prompt = writePolicy === "confirm_voice" ? "Dis oui pour enregistrer, ou non pour annuler." : "Confirme dans la fenêtre pour enregistrer.";
         const visible = prompt.slice(0, MAX_REPLY);
-        await callLuma(env, "/record", "POST", { role: "assistant", text: visible });
+        await record(visible);
         return { text: visible, show: true, events, pending: proposal, conversation_id: conversationId, conversation_name: conversationName };
       } catch (error) {
         const reason = error instanceof Error ? error.message : "guard_denied";
-        action = await callLuma(env, "/continue", "POST", { user_id: userId, turn_id: action.turn_id, result: { type: "write_refused", reason: writeRefusalReason(reason, "create") } });
+        action = await next(action, { type: "write_refused", reason: writeRefusalReason(reason, "create") });
         continue;
       }
     }
     const answer = String(action.text || "Je n'ai pas pu terminer. Peux-tu reformuler ?").slice(0, MAX_REPLY);
     return { text: answer, show: action.show !== false, events, provider: action.provider, model: action.model, conversation_id: conversationId, conversation_name: conversationName };
   }
-  return { text: "J'ai atteint la limite de vérifications pour cette demande. Reformule-la avec une seule action.", show: true, events, conversation_id: conversationId, conversation_name: conversationName };
+  return { text: await record("J'ai atteint la limite de vérifications pour cette demande. Reformule-la avec une seule action."), show: true, events, conversation_id: conversationId, conversation_name: conversationName };
 }
 
 // Parent Luma has no conversation ID, no persisted turn state and no Gateway
@@ -652,13 +670,29 @@ async function parentTurn(env: any, body: any) {
   return { text: "Je n’ai pas pu terminer cette consultation. Reformule ta question en une seule demande.", show: true, events };
 }
 
+// One question = one unit of the quota, even when it takes two requests.
+async function limitedParentTurn(env: any, body: any) {
+  if (!env.settings?.prepare) return parentTurn(env, body);
+  const planned = !!body?.execute_plan && await useParentTicket(env, body.execute_plan.ticket);
+  const usage = planned ? null : await consumeParentQuestion(env);
+  if (usage && !usage.allowed) return { text: parentQuotaMessage(usage), show: true, quota_reached: true };
+  try {
+    const result: any = await parentTurn(env, body);
+    if (result.type === "research") result.plan.ticket = await issueParentTicket(env);
+    return result;
+  } catch (error) {
+    if (usage) await refundParentQuestion(env, usage.key).catch(() => {});
+    throw error;
+  }
+}
+
 export async function LumaFunction(env: any, path: string, method: string, body: any, payload: any) {
   const userId = safeUserId(payload);
   const role = payload?.role;
   if (!userId || !["student", "parent"].includes(role)) return jsonResponse({ error: "forbidden" }, 403);
   try {
     if (role === "parent") {
-      if (path === "turn" && method === "POST") return jsonResponse(await parentTurn(env, body));
+      if (path === "turn" && method === "POST") return jsonResponse(await limitedParentTurn(env, body));
       if (path === "speak" && method === "POST") {
         const speech = await callLuma(env, "/speak", "POST", { text: body?.text, fallback: body?.fallback === true });
         return jsonResponse(speech);
@@ -675,6 +709,7 @@ export async function LumaFunction(env: any, path: string, method: string, body:
       const speech = await callLuma(env, "/speak", "POST", { text: body?.text, fallback: body?.fallback === true });
       return jsonResponse(speech);
     }
+    if (path === "parent-quota" && method === "GET") return jsonResponse(await parentQuotaStatus(env));
     if (path === "conversations" && method === "GET") return jsonResponse(await lumaConversations(env, userId));
     if (path.startsWith("conversations/") && method === "GET") {
       return jsonResponse(await lumaConversation(env, userId, path.slice("conversations/".length)));
@@ -683,16 +718,18 @@ export async function LumaFunction(env: any, path: string, method: string, body:
       const result = await commitPending(env, userId, body);
       return jsonResponse({ ...result, show: false, text: result.confirmed ? "C’est fait, la modification est enregistrée." : "D’accord, je n’ai rien changé." });
     }
-    if (path === "history" && method === "GET") return jsonResponse(await callLuma(env, `/history?user_id=${encodeURIComponent(userId)}`, "GET"));
+    // Kept for installed apps: there is no history outside the Gateway.
+    if (path === "history" && method === "GET") return jsonResponse({ messages: [] });
     if (path === "reset" && method === "POST") {
       const conversationId = safeConversationId(body?.conversation_id);
+      // The Gateway holds the only copy: a failed deletion must be visible.
       if (conversationId) {
-        try {
-          const owned = await lumaConversation(env, userId, conversationId);
-          if (owned.messages.length) await aiProxy(env, `conversations/${encodeURIComponent(conversationId)}`, "DELETE", undefined, undefined);
-        } catch { /* D1 reset remains authoritative. */ }
+        const owned = await lumaConversation(env, userId, conversationId);
+        if (!owned.messages.length) throw new Error("Cette discussion n’est pas encore visible dans la Gateway. Réessaie dans un instant pour l’effacer.");
+        const erased = await aiProxy(env, `conversations/${encodeURIComponent(conversationId)}`, "DELETE", undefined, undefined);
+        if (erased?.success === false) throw new Error("La discussion n’a pas pu être effacée. Réessaie dans un instant.");
       }
-      return jsonResponse(await callLuma(env, "/reset", "POST", { user_id: userId }));
+      return jsonResponse(await callLuma(env, "/reset", "POST", {}));
     }
     if (path === "transcribe" && method === "POST") {
       const audio = typeof body?.audio === "string" ? body.audio : "";
