@@ -31,6 +31,7 @@ import { CustomizationFunction } from "./backend/settings/customization.js";
 import { CredentialsFunction } from "./backend/settings/credentials.js";
 import { WorkspaceFunction } from "./backend/settings/workspace.js";
 import { AccountFunction } from "./backend/settings/account.js";
+import { needsPro, PlanFunction } from "./backend/settings/plan.js";
 import { ServerSettingsFunction, canManageServer } from "./backend/settings/server.js";
   
 import { acceptsFileGrant, acceptTransport, acceptsPublicRoute, apiHeaders, readBody } from "./backend/auth/http.js";
@@ -150,6 +151,7 @@ async function handle(request, env, ctx) {
           });
         }
       }
+      if (!isQuizInternal && await needsPro(env, url.pathname, method)) return failure(402, "pro_required");
       const rawUpload = method === "POST" && url.pathname === "/api/files/upload-stream";
       let rawUploadSize = 0;
       let body;
@@ -300,6 +302,8 @@ async function handle(request, env, ctx) {
           resp = await ExportFunction(env);
         } else if (url.pathname === "/api/settings/import" || url.pathname === "/api/settings/import/") {
           resp = await ImportFunction(env, method, body);
+        } else if (url.pathname === "/api/settings/plan" && method === "GET") {
+          resp = await PlanFunction(env);
         } else if (url.pathname === "/api/settings/privacy") {
           resp = await privacySettings(env,method,body);
         } else if (url.pathname === "/api/settings/stats" || url.pathname === "/api/settings/stats/") {

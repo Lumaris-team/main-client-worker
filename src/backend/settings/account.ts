@@ -6,7 +6,8 @@
 // POST   /api/settings/account/notifications/read → { id } | { all: true }
 // DELETE /api/settings/account/notifications      → { id }
 // POST   /api/settings/account/password           → { current, next }
-// POST   /api/settings/account/logins              → { cursor?, limit? }
+// POST   /api/settings/account/logins             → { cursor?, limit?, all? }
+// POST   /api/settings/account/logins/block       → { seq, blocked }
 //
 // Le mot de passe n'est jamais stocké en clair : authentication-client-worker
 // vérifie l'actuel et calcule l'empreinte salée du nouveau (routes internes),
@@ -230,15 +231,27 @@ export async function AccountFunction(env, sub, method, body, sessionPayload, ip
     if (!env.AUTH_CLIENT_WORKER) return { error: "auth_binding_missing" };
     const res = await env.AUTH_CLIENT_WORKER.fetch("https://authentication-client-worker/api/logins", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "X-Lumaris-Client-IP": ip },
       body: JSON.stringify({
         cursor: typeof body?.cursor === "string" ? body.cursor : null,
         limit: typeof body?.limit === "number" ? body.limit : 20,
+        all: body?.all === true,
         account: userId,
       }),
     }).catch(() => null);
     if (!res?.ok) return { error: "auth_unavailable" };
     return res.json();
+  }
+
+  // Bloque ou débloque le réseau d'une connexion de l'historique.
+  if (method === "POST" && path === "/logins/block") {
+    if (!env.AUTH_CLIENT_WORKER) return { error: "auth_binding_missing" };
+    const res = await env.AUTH_CLIENT_WORKER.fetch("https://authentication-client-worker/api/logins/block", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Lumaris-Client-IP": ip },
+      body: JSON.stringify({ seq: body?.seq, blocked: body?.blocked === true }),
+    }).catch(() => null);
+    return (await res?.json().catch(() => null)) ?? { error: "auth_unavailable" };
   }
 
   return { error: "method_not_allowed" };
