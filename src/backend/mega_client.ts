@@ -8,11 +8,11 @@
 //   ping          GET      connection check
 //   list/ read/ upload folder rename delete/   user files API
 
-async function megaRequest(env, path, { method = "GET", body }: any = {}) {
+async function megaRequest(env, path, { method = "GET", body, clientIp }: any = {}) {
   if (!env.MEGA_CLIENT) {
     throw new Error("MEGA_CLIENT service binding is not configured");
   }
-  const headers = {};
+  const headers = clientIp ? { "X-Lumaris-Client-IP": clientIp } : {};
   const init: any = { method, headers };
   if (body !== undefined) {
     headers["Content-Type"] = "application/json";
@@ -51,8 +51,9 @@ export async function megaPing(env) {
 
 // --- User files API (proxied from /api/files/*) ---
 
-export async function megaFilesProxy(env, subPath, method, body, headers) {
+export async function megaFilesProxy(env, subPath, method, body, headers, clientIp) {
   const megaHeaders = new Headers();
+  if (clientIp) megaHeaders.set("X-Lumaris-Client-IP", clientIp);
   for (const h of ["content-type"]) {
     const v = headers?.get?.(h);
     if (v) megaHeaders.set(h, v);
@@ -87,7 +88,7 @@ export async function megaFilesProxy(env, subPath, method, body, headers) {
 // Relay a raw file stream to mega-client-worker. This avoids reading the
 // multipart payload into memory in main-client-worker and avoids FormData
 // parsing/copying in mega-client-worker before MEGA's own chunked upload.
-export async function megaFileUploadStream(env, relativePath, body, size) {
+export async function megaFileUploadStream(env, relativePath, body, size, clientIp) {
   if (!env.MEGA_CLIENT) throw new Error("MEGA_CLIENT service binding is not configured");
   const url = new URL("https://mega.internal/upload-stream");
   url.searchParams.set("path", String(relativePath || ""));
@@ -96,6 +97,7 @@ export async function megaFileUploadStream(env, relativePath, body, size) {
     headers: {
       "Content-Type": "application/octet-stream",
       "X-File-Size": String(size),
+      ...(clientIp ? { "X-Lumaris-Client-IP": clientIp } : {}),
     },
     body,
   }));

@@ -135,7 +135,7 @@ async function handle(request, env, ctx) {
       // ED read endpoints. Everything else is refused.
       if (session.payload?.role === "parent") {
         const parentOk =
-          ((url.pathname === "/api/luma/turn" || url.pathname === "/api/luma/transcribe" || url.pathname === "/api/luma/speak") && method === "POST") ||
+          ((url.pathname === "/api/luma/turn" || url.pathname === "/api/luma/transcribe") && method === "POST") ||
           ((url.pathname === "/api/tasks/list" || url.pathname === "/api/tasks/meta") && method === "POST") ||
           (url.pathname === "/api/subjects/list" && method === "POST") ||
           // Register/unregister this device's own push token, nothing else.
@@ -240,8 +240,11 @@ async function handle(request, env, ctx) {
           // the storage D1 keeps the lightweight metadata (id = MEGA node ID)
           if (!env.MEGA_CLIENT) throw new Error("MEGA_CLIENT service binding is not configured");
           const sub = url.pathname.slice("/api/files/".length);
+          const clientIp = request.headers.get("CF-Connecting-IP") || "";
           if (sub.startsWith("content/") && method === "GET") {
-            const download = await env.MEGA_CLIENT.fetch("https://mega.internal/" + sub);
+            const download = await env.MEGA_CLIENT.fetch(new Request("https://mega.internal/" + sub, {
+              headers: clientIp ? { "X-Lumaris-Client-IP": clientIp } : {},
+            }));
             if (!download.ok) return failure(download.status, "download_failed");
             return new Response(download.body, {headers:{...corsHeaders,
               "Content-Type":"application/octet-stream","Content-Disposition":"attachment"}});
@@ -249,8 +252,8 @@ async function handle(request, env, ctx) {
           if (drive && sub === "upload" && !(body instanceof FormData)) return failure(400,"invalid_upload");
           try {
             resp = rawUpload
-              ? await megaFileUploadStream(env, body.relativePath, request.body, rawUploadSize)
-              : await megaFilesProxy(env, sub, method, body, headers);
+              ? await megaFileUploadStream(env, body.relativePath, request.body, rawUploadSize, clientIp)
+              : await megaFilesProxy(env, sub, method, body, headers, clientIp);
           } catch (e: any) {
             if (e?.status === 404) return failure(404, "not_found");
             if (e?.status === 400) return failure(400, "invalid_request");

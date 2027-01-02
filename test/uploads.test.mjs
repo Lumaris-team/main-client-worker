@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {megaFilesProxy} from '../src/backend/mega_client.ts';
+import {megaFilesProxy,megaFileUploadStream} from '../src/backend/mega_client.ts';
 import {aiProxy} from '../src/backend/ai_client.ts';
 
 for (const [service,proxy] of [['MEGA_CLIENT',megaFilesProxy],['AI_CLIENT',aiProxy]]) {
@@ -29,4 +29,14 @@ test('MEGA preserves 404 and 400 statuses on proxied errors',async()=>{
     const env={ MEGA_CLIENT: {fetch:async()=>Response.json({success:false,error:'missing'},{status})}};
     await assert.rejects(megaFilesProxy(env,'read/missing','GET'),err=>err.status===status && /missing/.test(err.message));
   }
+});
+
+test('MEGA file proxy forwards the originating client IP without adding it to request bodies',async()=>{
+  const seen=[];
+  const env={MEGA_CLIENT:{fetch:async request=>{seen.push(request);return Response.json({success:true});}}};
+  await megaFilesProxy(env,'list/files','GET',null,new Headers(),'192.0.2.19');
+  await megaFileUploadStream(env,'files/a.bin',new Uint8Array([1,2]),2,'192.0.2.19');
+  assert.equal(seen[0].headers.get('X-Lumaris-Client-IP'),'192.0.2.19');
+  assert.equal(seen[1].headers.get('X-Lumaris-Client-IP'),'192.0.2.19');
+  assert.equal(await seen[0].text(),'');
 });

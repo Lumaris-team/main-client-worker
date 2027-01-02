@@ -693,10 +693,6 @@ export async function LumaFunction(env: any, path: string, method: string, body:
   try {
     if (role === "parent") {
       if (path === "turn" && method === "POST") return jsonResponse(await limitedParentTurn(env, body));
-      if (path === "speak" && method === "POST") {
-        const speech = await callLuma(env, "/speak", "POST", { text: body?.text, fallback: body?.fallback === true });
-        return jsonResponse(speech);
-      }
       if (path === "transcribe" && method === "POST") {
         const audio = typeof body?.audio === "string" ? body.audio : "";
         if (!audio || audio.length > 15 * 1024 * 1024) return jsonResponse({ error: "invalid_audio" }, 413);
@@ -705,10 +701,6 @@ export async function LumaFunction(env: any, path: string, method: string, body:
       return jsonResponse({ error: "parent_read_only" }, 403);
     }
     if (path === "turn" && method === "POST") return jsonResponse(await turn(env, body, userId));
-    if (path === "speak" && method === "POST") {
-      const speech = await callLuma(env, "/speak", "POST", { text: body?.text, fallback: body?.fallback === true });
-      return jsonResponse(speech);
-    }
     if (path === "parent-quota" && method === "GET") return jsonResponse(await parentQuotaStatus(env));
     if (path === "conversations" && method === "GET") return jsonResponse(await lumaConversations(env, userId));
     if (path.startsWith("conversations/") && method === "GET") {
